@@ -1,0 +1,5 @@
+,Glioma,Meningioma,Pituitary,No Tumor
+Glioma,259,5,1,3
+Meningioma,5,257,4,1
+Pituitary,1,2,262,0
+No Tumor,3,1,2,246

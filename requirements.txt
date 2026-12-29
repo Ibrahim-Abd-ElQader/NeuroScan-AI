@@ -1,0 +1,17 @@
+# NeuroScan AI dependencies (Windows CPU-only compatible, Python 3.12+)
+# For lightweight CPU-only PyTorch on Windows, install torch/torchvision with:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.2.0
+torchvision>=0.17.0
+numpy>=1.26.0
+pandas>=2.2.0
+pillow>=10.2.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+plotly>=5.20.0
+streamlit>=1.57.0
+psutil>=5.9.8
+tqdm>=4.66.0
+pytest>=8.0.0

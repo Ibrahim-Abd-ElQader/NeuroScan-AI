@@ -1,0 +1,33 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local caches and temp files
+.cache/
+.tmp/
+*.tmp
+*.log
+
+# Datasets (excluded from repo and zip packaging)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*.csv
+data/processed/*.json
+
+# Trained weights & checkpoints
+models/checkpoints/*.pt
+models/checkpoints/*.pth
+
+# IDE / OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Output artifacts generated at runtime
+outputs/logs/*.log
+*.zip

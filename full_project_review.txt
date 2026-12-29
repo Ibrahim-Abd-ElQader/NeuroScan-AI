@@ -1,0 +1,5169 @@
+﻿=== FILE: dashboard\components\data_loader.py ===
+"""Cached data and model loading helpers for the NeuroScan AI Streamlit dashboard."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Optional
+
+import pandas as pd
+import streamlit as st
+
+from config import (
+    BEST_MODEL_PATH,
+    DATASET_REPORT_JSON,
+    EVALUATION_METRICS_JSON,
+    PER_CLASS_METRICS_CSV,
+    ROC_DATA_JSON,
+    SPLITS_CSV_PATH,
+    TRAINING_HISTORY_JSON,
+)
+from inference.predictor import MissingCheckpointError, MRIPredictor
+
+
+@st.cache_resource(max_entries=2, show_spinner="Loading NeuroScan AI model onto CPU...")
+def _load_predictor_cached(checkpoint_path_str: str, mtime_ns: int) -> MRIPredictor:
+    _ = mtime_ns  # Cache invalidation key when checkpoint file is updated
+    return MRIPredictor(checkpoint_path=Path(checkpoint_path_str))
+
+
+def get_predictor(checkpoint_path: Path = BEST_MODEL_PATH) -> Optional[MRIPredictor]:
+    """Return cached MRIPredictor if checkpoint exists, otherwise None."""
+    path = Path(checkpoint_path)
+    if not path.exists() or not path.is_file():
+        return None
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+        return _load_predictor_cached(str(path), mtime_ns)
+    except MissingCheckpointError:
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def _read_json_cached(path_str: str, mtime_ns: int) -> Any:
+    _ = mtime_ns
+    with open(path_str, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_json_if_exists(path: Path) -> Optional[Any]:
+    """Load a JSON artifact with file-modification-aware Streamlit caching."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return None
+    return _read_json_cached(str(p), p.stat().st_mtime_ns)
+
+
+@st.cache_data(show_spinner=False)
+def _read_csv_cached(path_str: str, mtime_ns: int) -> pd.DataFrame:
+    _ = mtime_ns
+    return pd.read_csv(path_str)
+
+
+def load_csv_if_exists(path: Path) -> Optional[pd.DataFrame]:
+    """Load a CSV artifact with file-modification-aware Streamlit caching."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return None
+    return _read_csv_cached(str(p), p.stat().st_mtime_ns)
+
+
+def load_dashboard_state() -> dict[str, Any]:
+    """Collect availability and cached artifacts for status banners and overview metrics."""
+    checkpoint_exists = BEST_MODEL_PATH.exists()
+    dataset_report = load_json_if_exists(DATASET_REPORT_JSON)
+    eval_metrics = load_json_if_exists(EVALUATION_METRICS_JSON)
+    training_history = load_json_if_exists(TRAINING_HISTORY_JSON)
+    roc_data = load_json_if_exists(ROC_DATA_JSON)
+    per_class_df = load_csv_if_exists(PER_CLASS_METRICS_CSV)
+    splits_df = load_csv_if_exists(SPLITS_CSV_PATH)
+
+    return {
+        "checkpoint_exists": checkpoint_exists,
+        "dataset_report": dataset_report,
+        "eval_metrics": eval_metrics,
+        "training_history": training_history,
+        "roc_data": roc_data,
+        "per_class_df": per_class_df,
+        "splits_df": splits_df,
+    }
+=== FILE: dashboard\components\ui_blocks.py ===
+"""Reusable UI components for the NeuroScan AI Streamlit dashboard."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from config import MEDICAL_DISCLAIMER
+
+
+def render_medical_disclaimer() -> None:
+    """Display the mandatory educational/research medical safety disclaimer."""
+    st.warning(
+        MEDICAL_DISCLAIMER,
+        icon=":material/health_and_safety:",
+    )
+
+
+def render_missing_training_notice(section_name: str = "this view") -> None:
+    """Inform the user clearly when training or evaluation outputs are not yet present."""
+    st.info(
+        f"Real model artifacts required for **{section_name}** were not found. "
+        "NeuroScan AI never displays simulated or hardcoded results.\n\n"
+        "Run the pipeline in PowerShell from the project root:\n"
+        "```powershell\n"
+        "python training/inspect_dataset.py\n"
+        "python training/train.py\n"
+        "python training/evaluate.py\n"
+        "```",
+        icon=":material/info:",
+    )
+
+
+def render_sidebar_status(state: dict) -> None:
+    """Render concise platform readiness indicators in the navigation sidebar."""
+    with st.sidebar:
+        st.markdown("**System readiness**")
+        if state["dataset_report"] is not None:
+            total = state["dataset_report"].get("total_valid_images", 0)
+            st.badge(f"Dataset: {total:,} scans", icon=":material/check_circle:", color="green")
+        else:
+            st.badge("Dataset: Not inspected", icon=":material/pending:", color="orange")
+
+        if state["checkpoint_exists"]:
+            st.badge("Model: Checkpoint ready", icon=":material/check_circle:", color="green")
+        else:
+            st.badge("Model: Untrained", icon=":material/pending:", color="orange")
+
+        if state["eval_metrics"] is not None:
+            acc = state["eval_metrics"]["overall_metrics"]["accuracy"] * 100.0
+            st.badge(f"Test acc: {acc:.2f}%", icon=":material/verified:", color="blue")
+        else:
+            st.badge("Evaluation: Pending", icon=":material/pending:", color="orange")
+
+        st.caption("CPU-only PyTorch runtime | Educational research prototype")
+=== FILE: dashboard\components\__init__.py ===
+"""Dashboard reusable UI components."""
+=== FILE: dashboard\pages\about.py ===
+"""Page 6 â€” About NeuroScan AI, Technical Architecture, Limitations & Disclaimer."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from config import DEFAULT_TRAINING_CONFIG
+from dashboard.components.ui_blocks import render_medical_disclaimer
+
+st.caption("Educational research architecture, hardware optimization, limitations, and clinical safety notice.")
+
+render_medical_disclaimer()
+
+col1, col2 = st.columns(2, gap="medium")
+
+with col1:
+    with st.container(border=True, height="stretch"):
+        st.subheader("Project objectives", icon=":material/biotech:")
+        st.markdown(
+            "- **Medical Image Classification:** Classify 2D Brain MRI slices across Glioma, Meningioma, Pituitary, and No Tumor.\n"
+            "- **Transfer Learning:** Fine-tune pretrained ImageNet MobileNetV3-Small on CPU-only hardware.\n"
+            "- **Explainable AI:** Provide transparent Grad-CAM spatial attribution maps from the final convolutional layer.\n"
+            "- **Leakage-Safe Evaluation:** Isolate a duplicate-aware held-out test split and report clinical-relevant metrics (sensitivity, specificity, macro F1, false negatives).\n"
+            "- **Interactive Visualization:** Deliver an accessible, responsive Streamlit dashboard."
+        )
+
+with col2:
+    with st.container(border=True, height="stretch"):
+        st.subheader("Technologies used", icon=":material/memory:")
+        st.markdown(
+            "- **Deep Learning:** PyTorch & Torchvision (CPU-only execution)\n"
+            "- **Explainability:** Custom PyTorch forward/backward hook Grad-CAM\n"
+            "- **Data & Metrics:** NumPy, Pandas, Pillow, Scikit-Learn\n"
+            "- **Visualization:** Plotly (interactive dashboard) & Matplotlib (static report figures)\n"
+            "- **Web Interface:** Streamlit 1.68 multipage navigation\n"
+            "- **Quality Assurance:** Pytest automated unit & integration suite"
+        )
+
+with st.container(border=True):
+    st.subheader("Model & CPU hardware optimization", icon=":material/speed:")
+    st.markdown(
+        f"- **Preferred Backbone:** `{DEFAULT_TRAINING_CONFIG.architecture}` (lightweight inverted-residual CNN with Squeeze-and-Excitation blocks, ~2.5M parameters).\n"
+        f"- **Input Resolution:** `{DEFAULT_TRAINING_CONFIG.image_size}x{DEFAULT_TRAINING_CONFIG.image_size}` RGB with ImageNet normalization.\n"
+        f"- **8 GB RAM & Windows Compatibility:** Lazy disk-backed PyTorch `Dataset` (never loads dataset into RAM), `batch_size={DEFAULT_TRAINING_CONFIG.batch_size}`, `num_workers={DEFAULT_TRAINING_CONFIG.num_workers}`, `pin_memory=False`, and `gc.collect()` between epochs.\n"
+        "- **Training Stability:** Two-stage transfer learning (head warmup + full fine-tuning), balanced inverse-frequency CrossEntropyLoss, AdamW optimizer, ReduceLROnPlateau scheduler, early stopping, and full checkpoint resumption (`last_checkpoint.pt` & `best_model.pt`)."
+    )
+
+lim1, lim2 = st.columns(2, gap="medium")
+with lim1:
+    with st.container(border=True, height="stretch"):
+        st.subheader("Dataset limitations", icon=":material/warning:")
+        st.markdown(
+            "- **No Verified Patient IDs:** Public Kaggle MRI compilations lack verified patient identifiers across every slice; perceptual-hash grouping mitigates exact/near-duplicate leakage, but visually distinct slices from the same patient could still appear across splits.\n"
+            "- **Multi-Source Heterogeneity:** Images combine Figshare, SARTAJ, and Br35H cohorts with varying scanner protocols, orientations, and contrast levels.\n"
+            "- **2D Slice Scope:** Models inspect single 2D slices rather than full 3D DICOM MRI volumes (T1, T1c, T2, FLAIR)."
+        )
+
+with lim2:
+    with st.container(border=True, height="stretch"):
+        st.subheader("Project & clinical limitations", icon=":material/shield:")
+        st.markdown(
+            "- **Educational Prototype Only:** Not FDA/CE cleared and not prospectively validated in a hospital workflow.\n"
+            "- **Coarse Attribution:** Grad-CAM highlights low-resolution convolutional feature activation (e.g., 7x7 upsampled) and is not a pixel-accurate tumor segmentation mask.\n"
+            "- **Distribution Shift Sensitivity:** Performance on external clinical scans with unseen artifacts, post-surgical changes, or other tumor subtypes is unverified.\n"
+            "- **Accuracy != Clinical Reliability:** High benchmark accuracy on curated public slices does not imply safe autonomous clinical triage."
+        )
+=== FILE: dashboard\pages\dataset_explorer.py ===
+"""Page 5 â€” Dataset Explorer, Integrity Report, and Preprocessing Summary."""
+
+from __future__ import annotations
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from PIL import Image, ImageOps
+
+from config import (
+    CLASS_DISPLAY_NAMES,
+    CLASS_NAMES,
+    DEFAULT_TRAINING_CONFIG,
+    PROJECT_ROOT,
+)
+from dashboard.components.data_loader import load_dashboard_state
+from dashboard.components.ui_blocks import render_missing_training_notice
+from training.transforms import get_preprocessing_summary
+from utils.visualization import CLASS_COLORS
+
+st.caption("Explore validated Brain MRI class counts, split integrity, image properties, and sample scans.")
+
+state = load_dashboard_state()
+report = state["dataset_report"]
+splits_df = state["splits_df"]
+
+if report is None:
+    render_missing_training_notice("dataset exploration")
+    st.stop()
+
+# Integrity & Split Summary KPIs
+with st.grid(4, gap="medium"):
+    st.metric(
+        "Validated images",
+        f"{report['total_valid_images']:,}",
+        delta=f"Discovered: {report['total_discovered_files']:,}",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Corrupted skipped",
+        f"{report['corrupted_images_count']}",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Exact duplicates removed",
+        f"{report['exact_duplicates_removed']}",
+        delta=f"Near-dup extras: {report['near_duplicate_images_extra']}",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Leaked groups across splits",
+        f"{report['leaked_groups_across_splits']}",
+        delta="Zero leakage verified" if report["leaked_groups_across_splits"] == 0 else "Warning",
+        border=True,
+        height="stretch",
+    )
+
+# Interactive Class Distribution & Split Breakdown
+col_chart, col_split = st.columns([1.2, 1], gap="medium")
+counts = report["images_per_class"]
+pcts = report["class_distribution_percent"]
+
+with col_chart:
+    with st.container(border=True):
+        chart_df = pd.DataFrame(
+            [
+                {
+                    "Class": CLASS_DISPLAY_NAMES[c],
+                    "Key": c,
+                    "Count": counts[c],
+                    "Share (%)": pcts[c],
+                }
+                for c in CLASS_NAMES
+            ]
+        )
+        fig = px.bar(
+            chart_df,
+            x="Class",
+            y="Count",
+            color="Key",
+            color_discrete_map=CLASS_COLORS,
+            text="Count",
+            title="Validated Image Count per Class",
+        )
+        fig.update_layout(
+            showlegend=False,
+            height=360,
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            margin=dict(l=20, r=20, t=50, b=20),
+        )
+        st.plotly_chart(
+            fig,
+            width="stretch",
+            alt="Bar chart of validated Brain MRI image counts across the four classes",
+        )
+
+with col_split:
+    with st.container(border=True):
+        st.subheader("Train / Val / Test split counts", icon=":material/dataset:")
+        st.caption(f"Strategy: {report['split_strategy']}")
+        split_rows = []
+        for sp_key, sp_label in (("train", "Train"), ("val", "Validation"), ("test", "Test (isolated)")):
+            sp_info = report["split_counts"][sp_key]
+            row = {"Split": sp_label, "Total": sp_info["total"]}
+            for c in CLASS_NAMES:
+                row[CLASS_DISPLAY_NAMES[c]] = sp_info["by_class"][c]
+            split_rows.append(row)
+        st.dataframe(
+            pd.DataFrame(split_rows),
+            hide_index=True,
+            width="stretch",
+            alt="Image counts across train, validation, and test splits for every class",
+        )
+
+# Sample MRI Gallery
+if splits_df is not None and not splits_df.empty:
+    with st.container(border=True):
+        st.subheader("Sample MRI images", icon=":material/visibility:")
+        gallery_cls = st.segmented_control(
+            "Filter sample class",
+            options=list(CLASS_NAMES),
+            default="glioma",
+            format_func=lambda c: CLASS_DISPLAY_NAMES[c],
+            key="explorer_sample_class",
+        )
+        if gallery_cls is None:
+            gallery_cls = "glioma"
+
+        subset = splits_df[splits_df["class_name"] == gallery_cls].head(4)
+        cols = st.columns(4, gap="small")
+        for col, (_, row) in zip(cols, subset.iterrows()):
+            img_path = PROJECT_ROOT / str(row["relative_path"])
+            if img_path.exists():
+                with Image.open(img_path) as img:
+                    thumb = ImageOps.fit(img.convert("RGB"), (224, 224))
+                    col.image(
+                        thumb,
+                        caption=f"{CLASS_DISPLAY_NAMES[gallery_cls]} ({row['width']}x{row['height']}, {row['split']})",
+                        alt=f"Sample {CLASS_DISPLAY_NAMES[gallery_cls]} MRI slice from {row['split']} split",
+                        width="stretch",
+                    )
+
+# Dimensions, Formats, and Preprocessing Details
+dim_col, prep_col = st.columns(2, gap="medium")
+dims = report["dimensions_summary"]
+
+with dim_col:
+    with st.container(border=True):
+        st.subheader("Image dimensions & formats", icon=":material/analytics:")
+        st.markdown(
+            f"- **Width range:** {dims['min_width']} â€“ {dims['max_width']} px (mean {dims['mean_width']} px)\n"
+            f"- **Height range:** {dims['min_height']} â€“ {dims['max_height']} px (mean {dims['mean_height']} px)\n"
+            f"- **File formats:** {report['image_formats']}\n"
+            f"- **Color modes:** {report['image_color_modes']}"
+        )
+        top_res = pd.DataFrame(
+            [{"Resolution": k, "Images": v} for k, v in dims.get("top_resolutions", {}).items()]
+        )
+        if not top_res.empty:
+            st.dataframe(
+                top_res,
+                hide_index=True,
+                width="stretch",
+                alt="Most frequent raw MRI image resolutions in the dataset",
+            )
+
+with prep_col:
+    with st.container(border=True):
+        st.subheader("Preprocessing & augmentation", icon=":material/tune:")
+        prep = get_preprocessing_summary(DEFAULT_TRAINING_CONFIG.image_size)
+        st.markdown(f"**Target input:** `{prep['image_size'][0]}x{prep['image_size'][1]}` {prep['color_mode']}")
+        st.markdown("**Training-only augmentations:**")
+        for item in prep["train_augmentations"]:
+            st.markdown(f"- {item}")
+        st.markdown("**Validation / Inference pipeline:**")
+        for item in prep["eval_inference_pipeline"]:
+            st.markdown(f"- {item}")
+
+# Source, License, and Documented Limitations
+with st.container(border=True):
+    st.subheader("Dataset source, license & limitations", icon=":material/info:")
+    info = report["dataset_info"]
+    st.markdown(
+        f"- **Dataset:** {info['name']}\n"
+        f"- **Author:** {info['author']}\n"
+        f"- **Source URL:** {info['url']}\n"
+        f"- **License:** {info['license']}\n"
+        f"- **Description:** {info['description']}"
+    )
+    st.markdown("**Documented dataset limitations:**")
+    for lim in report.get("limitations", []):
+        st.markdown(f"- {lim}")
+=== FILE: dashboard\pages\explainable_ai.py ===
+"""Page 3 â€” Explainable AI with Real Grad-CAM Visualizations."""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from config import CLASS_DISPLAY_NAMES, CLASS_NAMES
+from dashboard.components.data_loader import get_predictor
+from dashboard.components.ui_blocks import (
+    render_medical_disclaimer,
+    render_missing_training_notice,
+)
+from explainability.gradcam import GradCAM
+from training.transforms import InvalidImageError
+
+st.caption(
+    "Inspect gradient-weighted class activation heatmaps extracted from the final convolutional "
+    "layer of the trained NeuroScan AI model."
+)
+render_medical_disclaimer()
+
+predictor = get_predictor()
+if predictor is None:
+    render_missing_training_notice("Grad-CAM explainability")
+    st.stop()
+
+uploaded_xai = st.file_uploader(
+    "Upload a Brain MRI image (or reuse the scan from MRI analysis)",
+    type=["jpg", "jpeg", "png"],
+    accept_multiple_files=False,
+    key="xai_file_uploader",
+)
+
+if uploaded_xai is not None:
+    raw_bytes = uploaded_xai.getvalue()
+    if raw_bytes != st.session_state.mri_image_bytes:
+        st.session_state.mri_image_bytes = raw_bytes
+        st.session_state.mri_image_name = uploaded_xai.name
+        st.session_state.last_prediction = None
+
+image_bytes = st.session_state.mri_image_bytes
+image_name = st.session_state.mri_image_name
+
+if image_bytes is None:
+    st.info(
+        "No MRI scan loaded yet. Upload an image above or classify one on the **MRI analysis** page first.",
+        icon=":material/info:",
+    )
+    st.stop()
+
+clean_filename = image_name.split(" (true:")[0] if image_name else "upload.png"
+
+try:
+    orig_rgb, input_tensor = predictor.preprocess(image_bytes, filename=clean_filename)
+except InvalidImageError as exc:
+    st.error(f"Invalid MRI image: {exc}", icon=":material/error:")
+    st.stop()
+
+ctrl_col1, ctrl_col2 = st.columns([2, 1])
+with ctrl_col1:
+    target_choice = st.segmented_control(
+        "Target class to explain",
+        options=["auto"] + list(CLASS_NAMES),
+        default="auto",
+        format_func=lambda opt: "Predicted class (auto)" if opt == "auto" else CLASS_DISPLAY_NAMES[opt],
+        key="gradcam_target_choice",
+    )
+with ctrl_col2:
+    overlay_alpha = st.slider(
+        "Heatmap overlay opacity",
+        min_value=0.20,
+        max_value=0.75,
+        value=0.45,
+        step=0.05,
+        key="gradcam_alpha",
+    )
+
+target_idx = None if target_choice in (None, "auto") else CLASS_NAMES.index(target_choice)
+
+try:
+    gradcam = GradCAM(model=predictor.model, architecture=predictor.architecture)
+    cam_result = gradcam.generate(
+        input_tensor=input_tensor,
+        original_image=orig_rgb,
+        target_class_idx=target_idx,
+        class_names=predictor.class_names,
+        alpha=overlay_alpha,
+    )
+except Exception as exc:
+    st.error(f"Grad-CAM generation failed: {exc}", icon=":material/error:")
+    st.stop()
+
+# Top summary KPIs
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Explained class", cam_result.target_label, border=True, height="stretch")
+k2.metric("Class confidence", f"{cam_result.target_probability * 100:.2f}%", border=True, height="stretch")
+k3.metric("Peak attention region", cam_result.peak_region, border=True, height="stretch")
+k4.metric("High-activation area", f"{cam_result.high_activation_area_pct:.1f}%", border=True, height="stretch")
+
+# Side-by-side Original | Heatmap | Overlay
+c1, c2, c3 = st.columns(3, gap="medium")
+with c1:
+    with st.container(border=True):
+        st.markdown("**Original MRI**")
+        st.image(
+            cam_result.original_image,
+            alt=f"Original brain MRI slice for {image_name}",
+            width="stretch",
+        )
+with c2:
+    with st.container(border=True):
+        st.markdown("**Grad-CAM heatmap**")
+        st.image(
+            cam_result.heatmap_image,
+            alt=f"Grad-CAM activation heatmap highlighting {cam_result.peak_region} region",
+            width="stretch",
+        )
+with c3:
+    with st.container(border=True):
+        st.markdown("**Grad-CAM overlay**")
+        st.image(
+            cam_result.overlay_image,
+            alt=f"Grad-CAM overlay on original MRI for {cam_result.target_label}",
+            width="stretch",
+        )
+
+with st.container(border=True):
+    st.subheader("Interpretation of highlighted regions", icon=":material/psychology:")
+    st.markdown(cam_result.explanation_text)
+    st.caption(
+        "Important limitation: Grad-CAM provides coarse spatial attribution from the final convolutional "
+        "feature map (e.g., 7x7 before upsampling) to support model transparency. Highlighted regions "
+        "reflect features used by the neural network, not precise clinical lesion segmentation."
+    )
+=== FILE: dashboard\pages\model_performance.py ===
+"""Page 4 â€” Independent Test-Set Model Performance and Training Curves."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from dashboard.components.data_loader import load_dashboard_state
+from dashboard.components.ui_blocks import (
+    render_medical_disclaimer,
+    render_missing_training_notice,
+)
+from utils.visualization import (
+    plotly_confusion_matrix,
+    plotly_per_class_bar,
+    plotly_roc_curves,
+    plotly_training_curves,
+)
+
+st.caption("Genuine evaluation metrics computed strictly on the isolated test partition.")
+render_medical_disclaimer()
+
+state = load_dashboard_state()
+eval_metrics = state["eval_metrics"]
+history = state["training_history"]
+roc_data = state["roc_data"]
+per_class_df = state["per_class_df"]
+
+if eval_metrics is None:
+    render_missing_training_notice("model performance analytics")
+    if history:
+        st.subheader("Training history (evaluation pending)", icon=":material/show_chart:")
+        st.plotly_chart(
+            plotly_training_curves(history),
+            width="stretch",
+            alt="Training and validation accuracy and loss curves across epochs",
+        )
+    st.stop()
+
+overall = eval_metrics["overall_metrics"]
+model_summary = eval_metrics["model_summary"]
+
+# Top KPI wall
+with st.grid(4, gap="medium"):
+    st.metric(
+        "Test accuracy",
+        f"{overall['accuracy'] * 100:.2f}%",
+        delta=f"{overall['num_samples']} test scans",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Macro F1-score",
+        f"{overall['macro_f1']:.4f}",
+        delta=f"Weighted F1: {overall['weighted_f1']:.4f}",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Macro sensitivity (recall)",
+        f"{overall['macro_recall_sensitivity'] * 100:.2f}%",
+        delta=f"Specificity: {overall['macro_specificity'] * 100:.2f}%",
+        border=True,
+        height="stretch",
+    )
+    roc_auc_str = (
+        f"{overall['macro_roc_auc']:.4f}"
+        if overall.get("macro_roc_auc") is not None
+        else "N/A"
+    )
+    st.metric(
+        "Macro ROC-AUC",
+        roc_auc_str,
+        delta=f"Tumor FN: {overall['total_false_negatives_tumor_classes']}",
+        border=True,
+        height="stretch",
+        help="Total false negatives across Glioma, Meningioma, and Pituitary classes.",
+    )
+
+st.caption(
+    f"Model: `{model_summary['architecture']}` | Checkpoint epoch: {eval_metrics['checkpoint_epoch']} | "
+    f"Input size: {eval_metrics['image_size']}x{eval_metrics['image_size']} | "
+    f"Avg CPU inference: {eval_metrics['avg_inference_ms_per_image']:.2f} ms/image | "
+    f"Total params: {model_summary['total_parameters']:,}"
+)
+
+# Confusion matrix + ROC curves
+col_cm, col_roc = st.columns(2, gap="medium")
+with col_cm:
+    with st.container(border=True):
+        cm_info = eval_metrics["confusion_matrix"]
+        st.plotly_chart(
+            plotly_confusion_matrix(cm_info["matrix"], cm_info["labels"]),
+            width="stretch",
+            alt="Confusion matrix comparing true and predicted brain MRI classes on test set",
+        )
+
+with col_roc:
+    with st.container(border=True):
+        if roc_data is not None:
+            st.plotly_chart(
+                plotly_roc_curves(roc_data),
+                width="stretch",
+                alt="One-vs-Rest ROC curves and AUC scores for all four MRI classes",
+            )
+        else:
+            st.info("ROC curve data not found.", icon=":material/info:")
+
+# Per-class bar chart & table
+per_class_rows = eval_metrics.get("per_class_metrics", [])
+if per_class_rows:
+    with st.container(border=True):
+        st.plotly_chart(
+            plotly_per_class_bar(per_class_rows),
+            width="stretch",
+            alt="Grouped bar chart of per-class precision, recall, specificity, and F1-score",
+        )
+
+    st.subheader("Per-class evaluation table", icon=":material/table_chart:")
+    display_df = per_class_df.copy() if per_class_df is not None else pd.DataFrame(per_class_rows)
+    st.dataframe(
+        display_df,
+        hide_index=True,
+        width="stretch",
+        alt="Detailed per-class metrics including precision, recall, specificity, F1, and false negatives",
+    )
+
+# Training vs Validation curves
+if history:
+    with st.container(border=True):
+        st.subheader("Training vs validation learning curves", icon=":material/monitoring:")
+        st.plotly_chart(
+            plotly_training_curves(history),
+            width="stretch",
+            alt="Epoch-by-epoch training and validation accuracy and cross-entropy loss curves",
+        )
+        hist_df = pd.DataFrame(history)
+        st.caption(
+            f"Completed {len(hist_df)} epochs | Peak process RSS: "
+            f"{hist_df['process_rss_mb'].max():.1f} MB | "
+            f"Total recorded training time: {hist_df['epoch_seconds'].sum():.1f} s"
+        )
+=== FILE: dashboard\pages\mri_analysis.py ===
+"""Page 2 â€” Live MRI Upload, Validation, and Deep Learning Prediction."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from config import CLASS_DISPLAY_NAMES, CLASS_NAMES, PROJECT_ROOT
+from dashboard.components.data_loader import get_predictor, load_dashboard_state
+from dashboard.components.ui_blocks import (
+    render_medical_disclaimer,
+    render_missing_training_notice,
+)
+from training.transforms import InvalidImageError, load_rgb_image
+from utils.visualization import plotly_probability_chart
+
+st.caption("Upload a Brain MRI slice (JPG, JPEG, or PNG) to run real-time CPU classification.")
+render_medical_disclaimer()
+
+predictor = get_predictor()
+if predictor is None:
+    render_missing_training_notice("MRI analysis and prediction")
+    st.stop()
+
+state = load_dashboard_state()
+splits_df = state["splits_df"]
+
+col_upload, col_sample = st.columns([2, 1], vertical_alignment="top")
+
+with col_upload:
+    uploaded_file = st.file_uploader(
+        "Upload Brain MRI image",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=False,
+        key="mri_file_uploader",
+        help="Supported formats: JPG, JPEG, PNG.",
+    )
+
+with col_sample:
+    st.markdown("**Or load a held-out test MRI**")
+    if splits_df is not None:
+        test_df = splits_df[splits_df["split"] == "test"].reset_index(drop=True)
+        if not test_df.empty:
+            selected_cls = st.selectbox(
+                "Sample true class",
+                options=list(CLASS_NAMES),
+                format_func=lambda c: CLASS_DISPLAY_NAMES[c],
+                key="sample_test_class",
+            )
+            cls_rows = test_df[test_df["class_name"] == selected_cls].head(20).reset_index(drop=True)
+            sample_idx = st.number_input(
+                "Sample index",
+                min_value=0,
+                max_value=max(0, len(cls_rows) - 1),
+                value=0,
+                step=1,
+                key="sample_test_idx",
+            )
+            if st.button("Load test sample", icon=":material/upload_file:", width="stretch"):
+                row = cls_rows.iloc[int(sample_idx)]
+                sample_path = PROJECT_ROOT / str(row["relative_path"])
+                if sample_path.exists():
+                    st.session_state.mri_image_bytes = sample_path.read_bytes()
+                    st.session_state.mri_image_name = (
+                        f"{sample_path.name} (true: {CLASS_DISPLAY_NAMES[selected_cls]})"
+                    )
+                    st.session_state.last_prediction = None
+                    st.rerun()
+        else:
+            st.caption("No test split samples available.")
+    else:
+        st.caption("Run dataset inspection to browse test samples.")
+
+if uploaded_file is not None:
+    raw_bytes = uploaded_file.getvalue()
+    if raw_bytes != st.session_state.mri_image_bytes:
+        st.session_state.mri_image_bytes = raw_bytes
+        st.session_state.mri_image_name = uploaded_file.name
+        st.session_state.last_prediction = None
+
+image_bytes = st.session_state.mri_image_bytes
+image_name = st.session_state.mri_image_name
+
+if image_bytes is None:
+    st.info("Upload an MRI image above or load a held-out test sample to begin analysis.", icon=":material/info:")
+    st.stop()
+
+# Validate image before prediction
+clean_filename = image_name.split(" (true:")[0] if image_name else "upload.png"
+try:
+    validated_img = load_rgb_image(image_bytes, filename=clean_filename)
+except InvalidImageError as exc:
+    st.error(f"Invalid MRI image: {exc}", icon=":material/error:")
+    st.stop()
+
+preview_col, result_col = st.columns([1, 1.35], gap="large")
+
+with preview_col:
+    with st.container(border=True):
+        st.subheader("Input MRI preview", icon=":material/visibility:")
+        st.image(
+            validated_img,
+            caption=f"File: {image_name}",
+            alt=f"Uploaded brain MRI preview for {image_name}",
+            width="stretch",
+        )
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Width", f"{validated_img.width} px")
+        m2.metric("Height", f"{validated_img.height} px")
+        m3.metric("Model input", f"{predictor.image_size}x{predictor.image_size}")
+
+        run_clicked = st.button(
+            "Run MRI classification",
+            type="primary",
+            icon=":material/biotech:",
+            width="stretch",
+            key="run_prediction_btn",
+        )
+
+if run_clicked:
+    try:
+        prediction = predictor.predict(image_bytes, filename=clean_filename)
+        st.session_state.last_prediction = prediction
+    except InvalidImageError as exc:
+        st.error(f"Image validation failed during inference: {exc}", icon=":material/error:")
+        st.stop()
+    except Exception as exc:
+        st.error(f"Unexpected inference error: {exc}", icon=":material/error:")
+        st.stop()
+
+with result_col:
+    with st.container(border=True):
+        st.subheader("Prediction results", icon=":material/analytics:")
+        pred = st.session_state.last_prediction
+        if pred is None:
+            st.info(
+                "Click **Run MRI classification** to compute 4-class probabilities using the trained model.",
+                icon=":material/info:",
+            )
+        else:
+            kpi1, kpi2, kpi3 = st.columns(3)
+            kpi1.metric("Predicted class", pred.predicted_label, border=True, height="stretch")
+            kpi2.metric("Confidence", f"{pred.confidence * 100:.2f}%", border=True, height="stretch")
+            kpi3.metric("Inference time", f"{pred.inference_time_ms:.2f} ms", border=True, height="stretch")
+
+            fig = plotly_probability_chart(pred.probabilities)
+            st.plotly_chart(
+                fig,
+                width="stretch",
+                alt=(
+                    f"Probability distribution across all four brain MRI classes, "
+                    f"highest for {pred.predicted_label} at {pred.confidence * 100:.1f}%"
+                ),
+            )
+
+            prob_rows = [
+                {
+                    "Class": CLASS_DISPLAY_NAMES[c],
+                    "Probability (%)": round(pred.probabilities[c] * 100.0, 2),
+                }
+                for c in sorted(CLASS_NAMES, key=lambda k: pred.probabilities[k], reverse=True)
+            ]
+            st.dataframe(
+                pd.DataFrame(prob_rows),
+                hide_index=True,
+                width="stretch",
+                alt="Sorted class probability table for the uploaded MRI image",
+            )
+            st.caption(
+                f"Architecture: `{pred.architecture}` (checkpoint epoch {pred.checkpoint_epoch}). "
+                "Open **Explainable AI** in the sidebar to inspect Grad-CAM heatmaps for this scan."
+            )
+=== FILE: dashboard\pages\overview.py ===
+"""Page 1 â€” NeuroScan AI Overview."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from config import CLASS_DISPLAY_NAMES, CLASS_NAMES, DEFAULT_TRAINING_CONFIG
+from dashboard.components.data_loader import load_dashboard_state
+from dashboard.components.ui_blocks import (
+    render_medical_disclaimer,
+    render_missing_training_notice,
+)
+
+state = load_dashboard_state()
+dataset_report = state["dataset_report"]
+eval_metrics = state["eval_metrics"]
+checkpoint_exists = state["checkpoint_exists"]
+
+st.caption(
+    "Explainable Deep Learning Platform for Four-Class Brain Tumor MRI Classification "
+    "(Glioma, Meningioma, Pituitary, and No Tumor)"
+)
+
+render_medical_disclaimer()
+
+with st.container(border=True):
+    st.subheader("Platform summary", icon=":material/biotech:")
+    st.markdown(
+        "**NeuroScan AI** is an educational medical imaging research platform built with "
+        "CPU-optimized **PyTorch** transfer learning (**MobileNetV3-Small**) and **Grad-CAM** "
+        "visual explanations. It classifies 2D Brain MRI slices into four categories while "
+        "keeping evaluation strictly isolated on a duplicate-aware held-out test split."
+    )
+
+# Key status & metrics grid
+st.subheader("Key indicators", icon=":material/analytics:")
+
+total_scans = (
+    f"{dataset_report['total_valid_images']:,}" if dataset_report is not None else "Not inspected"
+)
+arch_name = (
+    eval_metrics["model_summary"]["architecture"]
+    if eval_metrics is not None
+    else DEFAULT_TRAINING_CONFIG.architecture
+)
+test_acc = (
+    f"{eval_metrics['overall_metrics']['accuracy'] * 100:.2f}%"
+    if eval_metrics is not None
+    else "Pending eval"
+)
+macro_f1 = (
+    f"{eval_metrics['overall_metrics']['macro_f1']:.4f}"
+    if eval_metrics is not None
+    else "Pending eval"
+)
+model_status = (
+    "Trained & evaluated"
+    if (checkpoint_exists and eval_metrics is not None)
+    else ("Checkpoint saved (eval pending)" if checkpoint_exists else "Untrained")
+)
+
+with st.grid(4, gap="medium"):
+    st.metric(
+        "Dataset images",
+        total_scans,
+        delta="4 classes" if dataset_report else None,
+        border=True,
+        height="stretch",
+        help="Total validated MRI slices after corruption and exact-duplicate filtering.",
+    )
+    st.metric(
+        "Model architecture",
+        arch_name,
+        delta=model_status,
+        border=True,
+        height="stretch",
+        help="Lightweight transfer-learning CNN designed for CPU-only Windows execution.",
+    )
+    st.metric(
+        "Test accuracy",
+        test_acc,
+        delta=(
+            f"{eval_metrics['overall_metrics']['num_samples']} test scans"
+            if eval_metrics
+            else None
+        ),
+        border=True,
+        height="stretch",
+        help="Measured strictly on the isolated test split.",
+    )
+    st.metric(
+        "Test macro F1-score",
+        macro_f1,
+        delta=(
+            f"ROC-AUC {eval_metrics['overall_metrics']['macro_roc_auc']:.3f}"
+            if eval_metrics and eval_metrics["overall_metrics"].get("macro_roc_auc") is not None
+            else None
+        ),
+        border=True,
+        height="stretch",
+        help="Unweighted mean F1 across all four classes.",
+    )
+
+st.subheader("System workflow", icon=":material/schema:")
+workflow_steps = [
+    ("1. MRI upload", "Validate JPG, JPEG, or PNG slice and convert to RGB."),
+    ("2. Preprocessing", "EXIF fix, deterministic resize, and ImageNet normalization."),
+    ("3. CPU inference", "Single-pass MobileNetV3-Small forward pass in inference mode."),
+    ("4. Confidence scores", "Softmax probabilities across Glioma, Meningioma, Pituitary, No Tumor."),
+    ("5. Grad-CAM", "Extract last-conv gradients to highlight influential MRI regions."),
+]
+with st.grid(5, gap="small"):
+    for title, desc in workflow_steps:
+        with st.container(border=True, height="stretch"):
+            st.markdown(f"**{title}**")
+            st.caption(desc)
+
+if dataset_report is not None:
+    st.subheader("Dataset summary", icon=":material/dataset:")
+    counts = dataset_report["images_per_class"]
+    pcts = dataset_report["class_distribution_percent"]
+    split_counts = dataset_report["split_counts"]
+    summary_rows = [
+        {
+            "Class": CLASS_DISPLAY_NAMES[c],
+            "Total images": counts[c],
+            "Share (%)": pcts[c],
+            "Train": split_counts["train"]["by_class"][c],
+            "Validation": split_counts["val"]["by_class"][c],
+            "Test (isolated)": split_counts["test"]["by_class"][c],
+        }
+        for c in CLASS_NAMES
+    ]
+    st.dataframe(
+        pd.DataFrame(summary_rows),
+        hide_index=True,
+        width="stretch",
+        alt="Class-wise counts across train, validation, and isolated test splits",
+    )
+else:
+    render_missing_training_notice("dataset statistics and model evaluation")
+
+if eval_metrics is None and dataset_report is not None:
+    render_missing_training_notice("test-set evaluation metrics")
+=== FILE: dashboard\pages\__init__.py ===
+"""Dashboard page modules."""
+=== FILE: dashboard\__init__.py ===
+"""NeuroScan AI Streamlit dashboard package."""
+=== FILE: explainability\gradcam.py ===
+"""Grad-CAM explainability module for NeuroScan AI."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+from config import CLASS_DISPLAY_NAMES, CLASS_NAMES
+from models.architecture import get_gradcam_target_layer
+
+
+@dataclass(frozen=True)
+class GradCAMResult:
+    """Outputs generated by Grad-CAM for a single MRI scan."""
+
+    original_image: Image.Image
+    heatmap_image: Image.Image
+    overlay_image: Image.Image
+    cam_array: np.ndarray
+    target_class: str
+    target_label: str
+    target_probability: float
+    probabilities: Dict[str, float]
+    peak_region: str
+    high_activation_area_pct: float
+    explanation_text: str
+
+
+class GradCAM:
+    """Gradient-weighted Class Activation Mapping for CNN architectures."""
+
+    def __init__(self, model: nn.Module, architecture: str) -> None:
+        self.model = model
+        self.architecture = architecture
+        self.target_layer = get_gradcam_target_layer(model, architecture)
+        self._activations: Optional[torch.Tensor] = None
+        self._gradients: Optional[torch.Tensor] = None
+        self._handles: list = []
+
+    def _register_hooks(self) -> None:
+        self._remove_hooks()
+
+        def forward_hook(_module, _inputs, output):
+            self._activations = output.detach()
+
+        def backward_hook(_module, _grad_input, grad_output):
+            if grad_output and grad_output[0] is not None:
+                self._gradients = grad_output[0].detach()
+
+        self._handles.append(self.target_layer.register_forward_hook(forward_hook))
+        self._handles.append(self.target_layer.register_full_backward_hook(backward_hook))
+
+    def _remove_hooks(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+    def generate(
+        self,
+        input_tensor: torch.Tensor,
+        original_image: Image.Image,
+        target_class_idx: Optional[int] = None,
+        class_names: Tuple[str, ...] = CLASS_NAMES,
+        alpha: float = 0.45,
+        colormap_name: str = "jet",
+    ) -> GradCAMResult:
+        """Compute Grad-CAM heatmap and overlay for an input tensor and original RGB image."""
+        if input_tensor.ndim != 4 or input_tensor.size(0) != 1:
+            raise ValueError("GradCAM.generate expects a 4D tensor of shape (1, C, H, W).")
+
+        self.model.eval()
+        for param in self.model.parameters():
+            param.requires_grad_(True)
+
+        self._activations = None
+        self._gradients = None
+        self._register_hooks()
+
+        try:
+            tensor = input_tensor.clone().detach().requires_grad_(True)
+            self.model.zero_grad(set_to_none=True)
+
+            logits = self.model(tensor)
+            probs = torch.softmax(logits, dim=1).squeeze(0)
+
+            if target_class_idx is None:
+                target_class_idx = int(torch.argmax(probs).item())
+
+            score = logits[0, target_class_idx]
+            score.backward()
+
+            if self._activations is None or self._gradients is None:
+                raise RuntimeError("Grad-CAM hooks failed to capture activations or gradients.")
+
+            # Global average pooling over spatial dimensions -> channel importance weights
+            weights = self._gradients.mean(dim=(2, 3), keepdim=True)  # (1, C, 1, 1)
+            cam = (weights * self._activations).sum(dim=1, keepdim=True)  # (1, 1, h, w)
+            cam = F.relu(cam)
+
+            cam_upsampled = F.interpolate(
+                cam,
+                size=(original_image.height, original_image.width),
+                mode="bilinear",
+                align_corners=False,
+            )
+            cam_np = cam_upsampled.squeeze().cpu().numpy().astype(np.float32)
+
+            cam_min, cam_max = float(cam_np.min()), float(cam_np.max())
+            if cam_max - cam_min > 1e-8:
+                cam_norm = (cam_np - cam_min) / (cam_max - cam_min)
+            else:
+                cam_norm = np.zeros_like(cam_np, dtype=np.float32)
+        finally:
+            self._remove_hooks()
+
+        cmap = matplotlib.colormaps[colormap_name]
+        heatmap_rgba = cmap(cam_norm)
+        heatmap_uint8 = (heatmap_rgba[:, :, :3] * 255.0).astype(np.uint8)
+        heatmap_image = Image.fromarray(heatmap_uint8, mode="RGB")
+
+        orig_rgb = original_image.convert("RGB")
+        orig_np = np.asarray(orig_rgb, dtype=np.float32)
+        heat_np = heatmap_uint8.astype(np.float32)
+        overlay_np = np.clip((1.0 - alpha) * orig_np + alpha * heat_np, 0, 255).astype(np.uint8)
+        overlay_image = Image.fromarray(overlay_np, mode="RGB")
+
+        peak_region, high_area_pct = _summarize_spatial_attention(cam_norm)
+
+        probs_dict = {
+            cls_name: float(prob)
+            for cls_name, prob in zip(class_names, probs.detach().cpu().tolist())
+        }
+        target_class = class_names[target_class_idx]
+        target_label = CLASS_DISPLAY_NAMES.get(target_class, target_class)
+        target_prob = probs_dict[target_class]
+
+        explanation_text = _build_explanation_text(
+            target_label=target_label,
+            target_prob=target_prob,
+            peak_region=peak_region,
+            high_area_pct=high_area_pct,
+            target_layer_name=type(self.target_layer).__name__,
+        )
+
+        return GradCAMResult(
+            original_image=orig_rgb,
+            heatmap_image=heatmap_image,
+            overlay_image=overlay_image,
+            cam_array=cam_norm,
+            target_class=target_class,
+            target_label=target_label,
+            target_probability=target_prob,
+            probabilities=probs_dict,
+            peak_region=peak_region,
+            high_activation_area_pct=high_area_pct,
+            explanation_text=explanation_text,
+        )
+
+
+def _summarize_spatial_attention(cam_norm: np.ndarray) -> tuple[str, float]:
+    """Identify the dominant spatial quadrant/region of high Grad-CAM activation."""
+    high_mask = cam_norm >= 0.6
+    high_area_pct = round(float(high_mask.mean() * 100.0), 1)
+
+    if not np.any(high_mask):
+        return "Diffuse / Low Contrast", high_area_pct
+
+    ys, xs = np.where(high_mask)
+    h, w = cam_norm.shape
+    cy = float(ys.mean()) / max(1, h)
+    cx = float(xs.mean()) / max(1, w)
+
+    vert = "Upper" if cy < 0.36 else ("Lower" if cy > 0.64 else "Central")
+    horiz = "Left" if cx < 0.36 else ("Right" if cx > 0.64 else "Midline")
+    region = f"{vert}-{horiz}" if not (vert == "Central" and horiz == "Midline") else "Central"
+    return region, high_area_pct
+
+
+def _build_explanation_text(
+    target_label: str,
+    target_prob: float,
+    peak_region: str,
+    high_area_pct: float,
+    target_layer_name: str,
+) -> str:
+    return (
+        f"Grad-CAM extracted positive feature-map gradients from the final convolutional block "
+        f"({target_layer_name}) with respect to the '{target_label}' class logit "
+        f"(confidence: {target_prob * 100:.2f}%). Warmer colors (red/yellow) highlight pixels "
+        f"that contributed most strongly to this prediction, while cool blue areas had minimal "
+        f"influence. Peak spatial activation is concentrated in the **{peak_region}** region "
+        f"(covering {high_area_pct:.1f}% of the slice above the 0.60 normalized threshold)."
+    )
+=== FILE: explainability\__init__.py ===
+"""NeuroScan AI explainability (Grad-CAM) package."""
+=== FILE: inference\predictor.py ===
+"""Reusable CPU-optimized inference engine for NeuroScan AI."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+import torch
+from PIL import Image
+
+from config import (
+    BEST_MODEL_PATH,
+    CLASS_DISPLAY_NAMES,
+    CLASS_NAMES,
+    DEFAULT_TRAINING_CONFIG,
+)
+from models.architecture import build_model
+from training.transforms import ImageSource, get_eval_transforms, load_rgb_image
+from utils.reproducibility import get_cpu_device
+
+
+class MissingCheckpointError(FileNotFoundError):
+    """Raised when the trained model checkpoint is missing or unreadable."""
+
+
+@dataclass(frozen=True)
+class PredictionResult:
+    """Structured prediction output from MRIPredictor."""
+
+    predicted_class: str
+    predicted_label: str
+    confidence: float
+    probabilities: Dict[str, float]
+    display_probabilities: Dict[str, float]
+    inference_time_ms: float
+    original_size: Tuple[int, int]
+    model_input_size: int
+    architecture: str
+    checkpoint_epoch: int
+
+
+class MRIPredictor:
+    """Loads a trained NeuroScan AI checkpoint once and runs validated CPU inference."""
+
+    def __init__(self, checkpoint_path: Path = BEST_MODEL_PATH) -> None:
+        self.checkpoint_path = Path(checkpoint_path)
+        if not self.checkpoint_path.exists() or not self.checkpoint_path.is_file():
+            raise MissingCheckpointError(
+                f"Trained checkpoint not found at '{self.checkpoint_path}'. "
+                "Please train the model first with 'python training/train.py'."
+            )
+
+        self.device = get_cpu_device()
+        try:
+            ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+        except Exception as exc:
+            raise MissingCheckpointError(
+                f"Failed to load checkpoint '{self.checkpoint_path}': {exc}"
+            ) from exc
+
+        if "model_state_dict" not in ckpt:
+            raise MissingCheckpointError(
+                f"Checkpoint '{self.checkpoint_path}' does not contain 'model_state_dict'."
+            )
+
+        self.architecture: str = str(
+            ckpt.get("architecture", DEFAULT_TRAINING_CONFIG.architecture)
+        )
+        self.image_size: int = int(
+            ckpt.get("image_size", DEFAULT_TRAINING_CONFIG.image_size)
+        )
+        self.dropout: float = float(ckpt.get("dropout", DEFAULT_TRAINING_CONFIG.dropout))
+        self.class_names: Tuple[str, ...] = tuple(ckpt.get("class_names", CLASS_NAMES))
+        self.checkpoint_epoch: int = int(ckpt.get("epoch", 0))
+
+        self.model = build_model(
+            architecture=self.architecture,
+            num_classes=len(self.class_names),
+            pretrained=False,
+            dropout=self.dropout,
+        ).to(self.device)
+        self.model.load_state_dict(ckpt["model_state_dict"])
+        self.model.eval()
+        for param in self.model.parameters():
+            param.requires_grad_(True)
+
+        self.transform = get_eval_transforms(image_size=self.image_size)
+
+    def preprocess(self, source: ImageSource, filename: Optional[str] = None) -> tuple[Image.Image, torch.Tensor]:
+        """Validate, load as RGB, and convert an MRI image into a normalized 4D tensor."""
+        rgb_image = load_rgb_image(source, filename=filename)
+        tensor = self.transform(rgb_image).unsqueeze(0).to(self.device)
+        return rgb_image, tensor
+
+    def predict(self, source: ImageSource, filename: Optional[str] = None) -> PredictionResult:
+        """Run CPU inference on an uploaded or local MRI image."""
+        rgb_image, input_tensor = self.preprocess(source, filename=filename)
+        orig_size = (rgb_image.width, rgb_image.height)
+
+        self.model.eval()
+        start = time.perf_counter()
+        with torch.inference_mode():
+            logits = self.model(input_tensor)
+            probs_tensor = torch.softmax(logits, dim=1).squeeze(0)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        probs_list = [float(p) for p in probs_tensor.cpu().tolist()]
+        probabilities = {
+            cls_name: prob for cls_name, prob in zip(self.class_names, probs_list)
+        }
+        display_probabilities = {
+            CLASS_DISPLAY_NAMES.get(cls_name, cls_name): prob
+            for cls_name, prob in probabilities.items()
+        }
+
+        best_idx = int(torch.argmax(probs_tensor).item())
+        predicted_class = self.class_names[best_idx]
+        predicted_label = CLASS_DISPLAY_NAMES.get(predicted_class, predicted_class)
+        confidence = probabilities[predicted_class]
+
+        return PredictionResult(
+            predicted_class=predicted_class,
+            predicted_label=predicted_label,
+            confidence=confidence,
+            probabilities=probabilities,
+            display_probabilities=display_probabilities,
+            inference_time_ms=round(elapsed_ms, 2),
+            original_size=orig_size,
+            model_input_size=self.image_size,
+            architecture=self.architecture,
+            checkpoint_epoch=self.checkpoint_epoch,
+        )
+=== FILE: inference\__init__.py ===
+"""NeuroScan AI inference engine package."""
+=== FILE: outputs\metrics\evaluation_metrics.json ===
+{
+  "checkpoint_path": "D:\\project\\NeuroScan-AI\\models\\checkpoints\\best_model.pt",
+  "checkpoint_epoch": 8,
+  "image_size": 224,
+  "evaluation_seconds": 20.365,
+  "avg_inference_ms_per_image": 19.36,
+  "model_summary": {
+    "architecture": "mobilenet_v3_small",
+    "total_parameters": 1521956,
+    "trainable_parameters": 1521956,
+    "gradcam_target_layer": "Conv2dNormActivation"
+  },
+  "overall_metrics": {
+    "num_samples": 1052,
+    "accuracy": 0.973384030418251,
+    "macro_precision": 0.9735517315924411,
+    "macro_recall_sensitivity": 0.9734586121001643,
+    "macro_specificity": 0.9911086972868122,
+    "macro_f1": 0.9734841033740491,
+    "weighted_precision": 0.973395163365818,
+    "weighted_recall": 0.973384030418251,
+    "weighted_f1": 0.973368534485104,
+    "macro_roc_auc": 0.9968558523784252,
+    "weighted_roc_auc": 0.996881956129188,
+    "total_false_negatives_tumor_classes": 22
+  },
+  "per_class_metrics": [
+    {
+      "class_name": "glioma",
+      "display_name": "Glioma",
+      "support": 268,
+      "precision": 0.9664179104477612,
+      "recall_sensitivity": 0.9664179104477612,
+      "specificity": 0.9885204081632653,
+      "f1_score": 0.9664179104477612,
+      "roc_auc": 0.9961425335059397,
+      "false_negatives": 9,
+      "false_positives": 9
+    },
+    {
+      "class_name": "meningioma",
+      "display_name": "Meningioma",
+      "support": 267,
+      "precision": 0.969811320754717,
+      "recall_sensitivity": 0.9625468164794008,
+      "specificity": 0.9898089171974522,
+      "f1_score": 0.9661654135338346,
+      "roc_auc": 0.9974331448746392,
+      "false_negatives": 10,
+      "false_positives": 8
+    },
+    {
+      "class_name": "pituitary",
+      "display_name": "Pituitary",
+      "support": 265,
+      "precision": 0.9739776951672863,
+      "recall_sensitivity": 0.9886792452830189,
+      "specificity": 0.9911054637865311,
+      "f1_score": 0.9812734082397003,
+      "roc_auc": 0.9991800724029632,
+      "false_negatives": 3,
+      "false_positives": 7
+    },
+    {
+      "class_name": "notumor",
+      "display_name": "No Tumor",
+      "support": 252,
+      "precision": 0.984,
+      "recall_sensitivity": 0.9761904761904762,
+      "specificity": 0.995,
+      "f1_score": 0.9800796812749004,
+      "roc_auc": 0.9946676587301587,
+      "false_negatives": 6,
+      "false_positives": 4
+    }
+  ],
+  "confusion_matrix": {
+    "labels": [
+      "Glioma",
+      "Meningioma",
+      "Pituitary",
+      "No Tumor"
+    ],
+    "matrix": [
+      [
+        259,
+        5,
+        1,
+        3
+      ],
+      [
+        5,
+        257,
+        4,
+        1
+      ],
+      [
+        1,
+        2,
+        262,
+        0
+      ],
+      [
+        3,
+        1,
+        2,
+        246
+      ]
+    ]
+  }
+}
+=== FILE: outputs\metrics\roc_curves.json ===
+{
+  "per_class": {
+    "glioma": {
+      "display_name": "Glioma",
+      "fpr": [
+        0.0,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.0012755102040816326,
+        0.002551020408163265,
+        0.002551020408163265,
+        0.003826530612244898,
+        0.003826530612244898,
+        0.00510204081632653,
+        0.00510204081632653,
+        0.007653061224489796,
+        0.007653061224489796,
+        0.01020408163265306,
+        0.01020408163265306,
+        0.011479591836734694,
+        0.011479591836734694,
+        0.012755102040816327,
+        0.015306122448979591,
+        0.017857142857142856,
+        0.02040816326530612,
+        0.02423469387755102,
+        0.02423469387755102,
+        0.02806122448979592,
+        0.030612244897959183,
+        0.036989795918367346,
+        0.039540816326530615,
+        0.04974489795918367,
+        0.04974489795918367,
+        0.05229591836734694,
+        0.05229591836734694,
+        0.05994897959183673,
+        0.0625,
+        0.07397959183673469,
+        0.07397959183673469,
+        0.16198979591836735,
+        0.16454081632653061,
+        0.16964285714285715,
+        0.16964285714285715,
+        0.17219387755102042,
+        0.1747448979591837,
+        0.19770408163265307,
+        0.2002551020408163,
+        0.21683673469387754,
+        0.2193877551020408,
+        0.22321428571428573,
+        0.22576530612244897,
+        0.24107142857142858,
+        0.24362244897959184,
+        0.2627551020408163,
+        0.2653061224489796,
+        0.3022959183673469,
+        0.3022959183673469,
+        0.30994897959183676,
+        0.3125,
+        0.3163265306122449,
+        0.31887755102040816,
+        0.3201530612244898,
+        0.3227040816326531,
+        0.4630102040816326,
+        0.4655612244897959,
+        1.0
+      ],
+      "tpr": [
+        0.0,
+        0.3843283582089552,
+        0.4253731343283582,
+        0.44402985074626866,
+        0.4552238805970149,
+        0.4626865671641791,
+        0.48134328358208955,
+        0.48507462686567165,
+        0.5074626865671642,
+        0.5111940298507462,
+        0.5261194029850746,
+        0.5298507462686567,
+        0.5447761194029851,
+        0.5522388059701493,
+        0.5597014925373134,
+        0.582089552238806,
+        0.5895522388059702,
+        0.917910447761194,
+        0.917910447761194,
+        0.9291044776119403,
+        0.9291044776119403,
+        0.9365671641791045,
+        0.9365671641791045,
+        0.9477611940298507,
+        0.9477611940298507,
+        0.9552238805970149,
+        0.9552238805970149,
+        0.9589552238805971,
+        0.9589552238805971,
+        0.9776119402985075,
+        0.9776119402985075,
+        0.9776119402985075,
+        0.9776119402985075,
+        0.9776119402985075,
+        0.9776119402985075,
+        0.9813432835820896,
+        0.9813432835820896,
+        0.9813432835820896,
+        0.9813432835820896,
+        0.9813432835820896,
+        0.9813432835820896,
+        0.9850746268656716,
+        0.9850746268656716,
+        0.9888059701492538,
+        0.9888059701492538,
+        0.9888059701492538,
+        0.9888059701492538,
+        0.9925373134328358,
+        0.9925373134328358,
+        0.9925373134328358,
+        0.9925373134328358,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        0.996268656716418,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "auc": 0.9961425335059397
+    },
+    "meningioma": {
+      "display_name": "Meningioma",
+      "fpr": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0012738853503184713,
+        0.0012738853503184713,
+        0.0025477707006369425,
+        0.0025477707006369425,
+        0.0025477707006369425,
+        0.0025477707006369425,
+        0.003821656050955414,
+        0.003821656050955414,
+        0.003821656050955414,
+        0.003821656050955414,
+        0.005095541401273885,
+        0.005095541401273885,
+        0.005095541401273885,
+        0.005095541401273885,
+        0.005095541401273885,
+        0.005095541401273885,
+        0.007643312101910828,
+        0.007643312101910828,
+        0.007643312101910828,
+        0.007643312101910828,
+        0.008917197452229299,
+        0.008917197452229299,
+        0.01019108280254777,
+        0.01019108280254777,
+        0.014012738853503185,
+        0.014012738853503185,
+        0.014012738853503185,
+        0.017834394904458598,
+        0.017834394904458598,
+        0.030573248407643312,
+        0.030573248407643312,
+        0.035668789808917196,
+        0.035668789808917196,
+        0.03694267515923567,
+        0.03694267515923567,
+        0.045859872611464965,
+        0.045859872611464965,
+        0.06369426751592357,
+        0.06369426751592357,
+        0.10445859872611465,
+        0.1070063694267516,
+        0.17452229299363056,
+        0.1770700636942675,
+        0.6420382165605095,
+        0.6445859872611465,
+        0.7401273885350318,
+        0.7426751592356687,
+        1.0
+      ],
+      "tpr": [
+        0.0,
+        0.003745318352059925,
+        0.011235955056179775,
+        0.23220973782771537,
+        0.2397003745318352,
+        0.2696629213483146,
+        0.27715355805243447,
+        0.2883895131086142,
+        0.2958801498127341,
+        0.3333333333333333,
+        0.3408239700374532,
+        0.37453183520599254,
+        0.38202247191011235,
+        0.47191011235955055,
+        0.4794007490636704,
+        0.5168539325842697,
+        0.5243445692883895,
+        0.5955056179775281,
+        0.5955056179775281,
+        0.6928838951310862,
+        0.6928838951310862,
+        0.7378277153558053,
+        0.7453183520599251,
+        0.7640449438202247,
+        0.7640449438202247,
+        0.7827715355805244,
+        0.7902621722846442,
+        0.8277153558052435,
+        0.8277153558052435,
+        0.8614232209737828,
+        0.8764044943820225,
+        0.8913857677902621,
+        0.898876404494382,
+        0.9213483146067416,
+        0.9213483146067416,
+        0.9288389513108615,
+        0.9363295880149812,
+        0.947565543071161,
+        0.947565543071161,
+        0.951310861423221,
+        0.951310861423221,
+        0.9625468164794008,
+        0.9625468164794008,
+        0.9662921348314607,
+        0.9737827715355806,
+        0.9737827715355806,
+        0.9775280898876404,
+        0.9775280898876404,
+        0.9812734082397003,
+        0.9812734082397003,
+        0.9850187265917603,
+        0.9850187265917603,
+        0.9887640449438202,
+        0.9887640449438202,
+        0.9962546816479401,
+        0.9962546816479401,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "auc": 0.9974331448746392
+    },
+    "pituitary": {
+      "display_name": "Pituitary",
+      "fpr": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0012706480304955528,
+        0.0012706480304955528,
+        0.0025412960609911056,
+        0.0025412960609911056,
+        0.0038119440914866584,
+        0.0038119440914866584,
+        0.0063532401524777635,
+        0.0063532401524777635,
+        0.008894536213468869,
+        0.008894536213468869,
+        0.010165184243964422,
+        0.010165184243964422,
+        0.011435832274459974,
+        0.011435832274459974,
+        0.016518424396442185,
+        0.016518424396442185,
+        0.05972045743329098,
+        0.062261753494282084,
+        0.08513341804320203,
+        0.08767471410419314,
+        0.09275730622617535,
+        0.09529860228716645,
+        0.10673443456162643,
+        0.10927573062261753,
+        0.17026683608640406,
+        0.17280813214739518,
+        0.18932655654383734,
+        0.19186785260482847,
+        0.21473951715374842,
+        0.21728081321473952,
+        0.25921219822109276,
+        0.2617534942820839,
+        0.2833545108005083,
+        0.28589580686149935,
+        0.28716645489199494,
+        0.289707750952986,
+        0.3036848792884371,
+        0.3062261753494282,
+        0.3303684879288437,
+        0.33290978398983484,
+        0.4548919949174079,
+        0.45743329097839897,
+        0.4663278271918678,
+        0.46886912325285895,
+        0.48538754764930114,
+        0.48792884371029227,
+        0.5717916137229987,
+        0.5743329097839899,
+        0.7013977128335451,
+        0.7039390088945362,
+        0.7547649301143583,
+        0.7573062261753494,
+        1.0
+      ],
+      "tpr": [
+        0.0,
+        0.022641509433962263,
+        0.04905660377358491,
+        0.06415094339622641,
+        0.07547169811320754,
+        0.09056603773584905,
+        0.09811320754716982,
+        0.10566037735849057,
+        0.11320754716981132,
+        0.1169811320754717,
+        0.12830188679245283,
+        0.14339622641509434,
+        0.15849056603773584,
+        0.17358490566037735,
+        0.18490566037735848,
+        0.19245283018867926,
+        0.2037735849056604,
+        0.22641509433962265,
+        0.23018867924528302,
+        0.23773584905660378,
+        0.24150943396226415,
+        0.2490566037735849,
+        0.2528301886792453,
+        0.26037735849056604,
+        0.2641509433962264,
+        0.27169811320754716,
+        0.3169811320754717,
+        0.32452830188679244,
+        0.33584905660377357,
+        0.3433962264150943,
+        0.3622641509433962,
+        0.36981132075471695,
+        0.630188679245283,
+        0.630188679245283,
+        0.9207547169811321,
+        0.9207547169811321,
+        0.9584905660377359,
+        0.9584905660377359,
+        0.9660377358490566,
+        0.9660377358490566,
+        0.9735849056603774,
+        0.9735849056603774,
+        0.9886792452830189,
+        0.9886792452830189,
+        0.9924528301886792,
+        0.9924528301886792,
+        0.9962264150943396,
+        0.9962264150943396,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "auc": 0.9991800724029632
+    },
+    "notumor": {
+      "display_name": "No Tumor",
+      "fpr": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.00125,
+        0.00125,
+        0.00125,
+        0.00125,
+        0.00125,
+        0.00375,
+        0.00375,
+        0.00875,
+        0.00875,
+        0.01625,
+        0.01875,
+        0.01875,
+        0.02125,
+        0.02375,
+        0.02625,
+        0.02875,
+        0.12125,
+        0.12375,
+        0.13875,
+        0.13875,
+        0.155,
+        0.155,
+        0.16,
+        0.1625,
+        0.2025,
+        0.205,
+        0.23625,
+        0.23875,
+        0.24375,
+        0.24625,
+        0.3125,
+        0.315,
+        0.56125,
+        0.56375,
+        0.58,
+        0.5825,
+        0.59625,
+        0.59875,
+        0.62375,
+        0.62625,
+        0.68125,
+        0.68375,
+        0.975,
+        0.975,
+        1.0
+      ],
+      "tpr": [
+        0.0,
+        0.1111111111111111,
+        0.1746031746031746,
+        0.20238095238095238,
+        0.23412698412698413,
+        0.25793650793650796,
+        0.2777777777777778,
+        0.30158730158730157,
+        0.30952380952380953,
+        0.3134920634920635,
+        0.3253968253968254,
+        0.3333333333333333,
+        0.34523809523809523,
+        0.3611111111111111,
+        0.36904761904761907,
+        0.373015873015873,
+        0.38492063492063494,
+        0.3888888888888889,
+        0.3968253968253968,
+        0.4087301587301587,
+        0.42063492063492064,
+        0.42857142857142855,
+        0.4444444444444444,
+        0.4523809523809524,
+        0.5119047619047619,
+        0.5198412698412699,
+        0.5515873015873016,
+        0.5634920634920635,
+        0.5674603174603174,
+        0.5753968253968254,
+        0.6111111111111112,
+        0.6190476190476191,
+        0.6388888888888888,
+        0.6468253968253969,
+        0.7103174603174603,
+        0.7182539682539683,
+        0.9007936507936508,
+        0.9007936507936508,
+        0.9404761904761905,
+        0.9484126984126984,
+        0.9603174603174603,
+        0.9682539682539683,
+        0.9682539682539683,
+        0.9761904761904762,
+        0.9761904761904762,
+        0.9801587301587301,
+        0.9801587301587301,
+        0.9801587301587301,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9880952380952381,
+        0.9920634920634921,
+        0.9920634920634921,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        0.996031746031746,
+        1.0,
+        1.0
+      ],
+      "auc": 0.9946676587301587
+    }
+  },
+  "macro_roc_auc": 0.9968558523784252,
+  "weighted_roc_auc": 0.996881956129188
+}
+=== FILE: outputs\metrics\training_history.json ===
+[
+  {
+    "epoch": 1,
+    "train_loss": 0.71206,
+    "val_loss": 0.58001,
+    "train_acc": 0.72553,
+    "val_acc": 0.8019,
+    "train_macro_f1": 0.72566,
+    "val_macro_f1": 0.80183,
+    "lr": 0.0003,
+    "epoch_seconds": 111.39,
+    "trainable_params": 594948,
+    "total_params": 1521956,
+    "process_rss_mb": 199.9,
+    "system_ram_used_pct": 89.4
+  },
+  {
+    "epoch": 2,
+    "train_loss": 0.38754,
+    "val_loss": 0.26628,
+    "train_acc": 0.85889,
+    "val_acc": 0.90476,
+    "train_macro_f1": 0.85984,
+    "val_macro_f1": 0.90538,
+    "lr": 0.0003,
+    "epoch_seconds": 244.12,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 259.7,
+    "system_ram_used_pct": 88.7
+  },
+  {
+    "epoch": 3,
+    "train_loss": 0.22487,
+    "val_loss": 0.2352,
+    "train_acc": 0.91721,
+    "val_acc": 0.90952,
+    "train_macro_f1": 0.91775,
+    "val_macro_f1": 0.91012,
+    "lr": 0.0003,
+    "epoch_seconds": 288.44,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 173.0,
+    "system_ram_used_pct": 88.9
+  },
+  {
+    "epoch": 4,
+    "train_loss": 0.16145,
+    "val_loss": 0.21327,
+    "train_acc": 0.94576,
+    "val_acc": 0.93238,
+    "train_macro_f1": 0.94617,
+    "val_macro_f1": 0.93224,
+    "lr": 0.0003,
+    "epoch_seconds": 312.76,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 126.5,
+    "system_ram_used_pct": 88.3
+  },
+  {
+    "epoch": 5,
+    "train_loss": 0.11928,
+    "val_loss": 0.15847,
+    "train_acc": 0.95942,
+    "val_acc": 0.95524,
+    "train_macro_f1": 0.95967,
+    "val_macro_f1": 0.95584,
+    "lr": 0.0003,
+    "epoch_seconds": 236.73,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 176.4,
+    "system_ram_used_pct": 88.5
+  },
+  {
+    "epoch": 6,
+    "train_loss": 0.10251,
+    "val_loss": 0.16929,
+    "train_acc": 0.96411,
+    "val_acc": 0.95238,
+    "train_macro_f1": 0.96439,
+    "val_macro_f1": 0.95298,
+    "lr": 0.0003,
+    "epoch_seconds": 170.84,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 198.2,
+    "system_ram_used_pct": 88.4
+  },
+  {
+    "epoch": 7,
+    "train_loss": 0.10142,
+    "val_loss": 0.12351,
+    "train_acc": 0.96656,
+    "val_acc": 0.96,
+    "train_macro_f1": 0.96682,
+    "val_macro_f1": 0.96026,
+    "lr": 0.0003,
+    "epoch_seconds": 182.92,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 181.6,
+    "system_ram_used_pct": 89.0
+  },
+  {
+    "epoch": 8,
+    "train_loss": 0.08332,
+    "val_loss": 0.11567,
+    "train_acc": 0.97288,
+    "val_acc": 0.96,
+    "train_macro_f1": 0.97307,
+    "val_macro_f1": 0.9604,
+    "lr": 0.0003,
+    "epoch_seconds": 213.06,
+    "trainable_params": 1521956,
+    "total_params": 1521956,
+    "process_rss_mb": 158.7,
+    "system_ram_used_pct": 89.1
+  }
+]
+=== FILE: outputs\reports\dataset_report.json ===
+{
+  "dataset_info": {
+    "name": "Brain Tumor MRI Dataset",
+    "author": "Masoud Nickparvar",
+    "url": "https://www.kaggle.com/datasets/masoudnickparvar/brain-tumor-mri-dataset",
+    "license": "CC0: Public Domain (verify on Kaggle dataset page before redistribution)",
+    "description": "Four-class Brain MRI dataset combining Figshare, SARTAJ, and Br35H sources into Training and Testing folders covering Glioma, Meningioma, Pituitary, and No Tumor."
+  },
+  "raw_directory": "D:\\project\\NeuroScan-AI\\data\\raw",
+  "splits_csv": "D:\\project\\NeuroScan-AI\\data\\processed\\splits.csv",
+  "total_discovered_files": 7200,
+  "corrupted_images_count": 0,
+  "corrupted_images": [],
+  "exact_duplicates_detected": 187,
+  "exact_duplicates_removed": 187,
+  "near_duplicate_images_extra": 1039,
+  "cross_original_split_duplicate_groups": 284,
+  "conflicting_label_images_removed": 7,
+  "total_valid_images": 7006,
+  "images_per_class": {
+    "glioma": 1785,
+    "meningioma": 1778,
+    "pituitary": 1762,
+    "notumor": 1681
+  },
+  "class_distribution_percent": {
+    "glioma": 25.48,
+    "meningioma": 25.38,
+    "pituitary": 25.15,
+    "notumor": 23.99
+  },
+  "display_names": {
+    "glioma": "Glioma",
+    "meningioma": "Meningioma",
+    "pituitary": "Pituitary",
+    "notumor": "No Tumor"
+  },
+  "split_strategy": "Perceptual-hash (dHash) group-aware StratifiedGroupKFold (70% train / 15% val / 15% test)",
+  "patient_identifiers_found": 0,
+  "leaked_groups_across_splits": 0,
+  "split_counts": {
+    "train": {
+      "total": 4904,
+      "by_class": {
+        "glioma": 1250,
+        "meningioma": 1244,
+        "pituitary": 1233,
+        "notumor": 1177
+      }
+    },
+    "val": {
+      "total": 1050,
+      "by_class": {
+        "glioma": 267,
+        "meningioma": 267,
+        "pituitary": 264,
+        "notumor": 252
+      }
+    },
+    "test": {
+      "total": 1052,
+      "by_class": {
+        "glioma": 268,
+        "meningioma": 267,
+        "pituitary": 265,
+        "notumor": 252
+      }
+    }
+  },
+  "image_formats": {
+    "JPEG": 7196,
+    "PNG": 4
+  },
+  "image_color_modes": {
+    "RGB": 4129,
+    "L": 3067,
+    "RGBA": 3,
+    "P": 1
+  },
+  "dimensions_summary": {
+    "min_width": 150,
+    "max_width": 1375,
+    "mean_width": 453.3,
+    "min_height": 167,
+    "max_height": 1446,
+    "mean_height": 456.9,
+    "top_resolutions": {
+      "512x512": 5014,
+      "225x225": 338,
+      "630x630": 90,
+      "201x251": 57,
+      "228x221": 51,
+      "232x217": 50,
+      "236x236": 48,
+      "442x442": 48,
+      "150x198": 44,
+      "200x252": 43
+    }
+  },
+  "limitations": [
+    "Public Kaggle MRI releases do not provide verified patient identifiers across all slices; near-duplicate perceptual hash grouping mitigates slice leakage, but multiple distinct slices from the same scan may still exist if visually dissimilar.",
+    "The dataset aggregates multiple heterogeneous public sources (Figshare, SARTAJ, Br35H) with varying image resolutions, contrast windowing, and scanner protocols.",
+    "2D slice-level MRI classification lacks 3D volumetric context and clinical patient history.",
+    "Original Kaggle Testing/Training directories can share near-duplicates; therefore NeuroScan AI performs exact deduplication and group-aware re-splitting with a strictly isolated test partition."
+  ]
+}
+=== FILE: tests\test_dashboard.py ===
+"""End-to-end UI tests for the 6-page NeuroScan AI Streamlit dashboard using AppTest."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_PATH = PROJECT_ROOT / "app.py"
+
+
+@pytest.mark.parametrize(
+    "page_rel_path",
+    [
+        "dashboard/pages/overview.py",
+        "dashboard/pages/mri_analysis.py",
+        "dashboard/pages/explainable_ai.py",
+        "dashboard/pages/model_performance.py",
+        "dashboard/pages/dataset_explorer.py",
+        "dashboard/pages/about.py",
+    ],
+)
+def test_all_dashboard_pages_render_without_exception(page_rel_path: str):
+    at = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+    assert not at.exception
+    if page_rel_path != "dashboard/pages/overview.py":
+        at.switch_page(page_rel_path).run()
+        assert not at.exception
+=== FILE: tests\test_dataset.py ===
+"""Tests for NeuroScan AI dataset inspection, validation, and PyTorch Dataset."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from config import CLASS_NAMES
+from training.dataset import BrainMRIDataset, create_dataloaders
+from training.inspect_dataset import inspect_and_split_dataset
+from training.transforms import (
+    InvalidImageError,
+    get_eval_transforms,
+    get_train_transforms,
+    load_rgb_image,
+    validate_image_extension,
+)
+
+
+def _save_synthetic_mri(path: Path, size: tuple[int, int] = (128, 128), seed_val: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed_val)
+    arr = rng.integers(0, 255, size=(size[1], size[0]), dtype=np.uint8)
+    img = Image.fromarray(arr, mode="L")
+    img.save(path, format="JPEG")
+
+
+def test_validate_image_extension():
+    assert validate_image_extension("scan.jpg") == ".jpg"
+    assert validate_image_extension("SCAN.JPEG") == ".jpeg"
+    assert validate_image_extension("slice.png") == ".png"
+
+    with pytest.raises(InvalidImageError):
+        validate_image_extension("notes.txt")
+    with pytest.raises(InvalidImageError):
+        validate_image_extension("scan.bmp")
+    with pytest.raises(InvalidImageError):
+        validate_image_extension("no_extension")
+
+
+def test_load_rgb_image_valid_and_corrupted(tmp_path: Path):
+    valid_path = tmp_path / "valid.png"
+    arr = np.full((64, 64), 120, dtype=np.uint8)
+    Image.fromarray(arr, mode="L").save(valid_path, format="PNG")
+
+    loaded = load_rgb_image(valid_path)
+    assert loaded.mode == "RGB"
+    assert loaded.size == (64, 64)
+
+    # Bytes upload
+    buf = BytesIO()
+    loaded.save(buf, format="JPEG")
+    from_bytes = load_rgb_image(buf.getvalue(), filename="upload.jpg")
+    assert from_bytes.mode == "RGB"
+
+    # Corrupted bytes
+    with pytest.raises(InvalidImageError):
+        load_rgb_image(b"not-a-valid-image", filename="bad.jpg")
+
+    # Empty bytes
+    with pytest.raises(InvalidImageError):
+        load_rgb_image(b"", filename="empty.png")
+
+    # Corrupted file on disk
+    bad_file = tmp_path / "corrupt.jpg"
+    bad_file.write_bytes(b"\xff\xd8\xff\xe0corrupted")
+    with pytest.raises(InvalidImageError):
+        load_rgb_image(bad_file)
+
+
+def test_transforms_output_shape():
+    img = Image.new("RGB", (300, 250), color=(100, 120, 140))
+    train_t = get_train_transforms(image_size=160)(img)
+    eval_t = get_eval_transforms(image_size=224)(img)
+    assert train_t.shape == (3, 160, 160)
+    assert eval_t.shape == (3, 224, 224)
+
+
+def test_inspect_and_split_dataset_duplicate_and_corruption_handling(tmp_path: Path):
+    raw_dir = tmp_path / "raw"
+    # Create 6 distinct images per class = 24 valid images + 1 exact duplicate + 1 corrupted file
+    seed = 100
+    for cls_name in CLASS_NAMES:
+        for i in range(6):
+            _save_synthetic_mri(raw_dir / "Training" / cls_name / f"{cls_name}_{i}.jpg", seed_val=seed)
+            seed += 1
+
+    # Add exact duplicate across Testing folder
+    dup_src = raw_dir / "Training" / "glioma" / "glioma_0.jpg"
+    dup_dst = raw_dir / "Testing" / "glioma" / "glioma_0_dup.jpg"
+    dup_dst.parent.mkdir(parents=True, exist_ok=True)
+    dup_dst.write_bytes(dup_src.read_bytes())
+
+    # Add corrupted image
+    corrupt_path = raw_dir / "Testing" / "notumor" / "corrupt.jpg"
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"corrupt_payload")
+
+    splits_csv = tmp_path / "processed" / "splits.csv"
+    report_json = tmp_path / "reports" / "dataset_report.json"
+
+    report = inspect_and_split_dataset(
+        raw_dir=raw_dir,
+        splits_csv=splits_csv,
+        report_json=report_json,
+        seed=42,
+    )
+
+    assert report["corrupted_images_count"] == 1
+    assert report["exact_duplicates_removed"] == 1
+    assert report["total_valid_images"] == 24
+    assert report["leaked_groups_across_splits"] == 0
+    assert splits_csv.exists()
+    assert report_json.exists()
+
+    train_loader, val_loader, test_loader, train_ds = create_dataloaders(
+        splits_csv=splits_csv,
+        image_size=160,
+        batch_size=4,
+        num_workers=0,
+    )
+    assert len(train_ds) > 0
+    batch_x, batch_y = next(iter(train_loader))
+    assert batch_x.shape[1:] == (3, 160, 160)
+    assert batch_y.ndim == 1
+    assert len(val_loader.dataset) > 0
+    assert len(test_loader.dataset) > 0
+=== FILE: tests\test_gradcam.py ===
+"""Tests for NeuroScan AI Grad-CAM explainability."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from config import CLASS_NAMES, NUM_CLASSES
+from explainability.gradcam import GradCAM
+from models.architecture import build_model
+from training.transforms import get_eval_transforms
+
+
+@pytest.mark.parametrize("arch", ["mobilenet_v3_small", "resnet18"])
+def test_gradcam_generation_cpu(arch: str):
+    model = build_model(architecture=arch, num_classes=NUM_CLASSES, pretrained=False)
+    model.eval()
+
+    orig_img = Image.fromarray(
+        np.random.default_rng(12).integers(0, 255, size=(192, 240, 3), dtype=np.uint8),
+        mode="RGB",
+    )
+    input_tensor = get_eval_transforms(image_size=160)(orig_img).unsqueeze(0)
+
+    gradcam = GradCAM(model=model, architecture=arch)
+    result = gradcam.generate(
+        input_tensor=input_tensor,
+        original_image=orig_img,
+        class_names=CLASS_NAMES,
+    )
+
+    assert result.heatmap_image.size == orig_img.size
+    assert result.overlay_image.size == orig_img.size
+    assert result.heatmap_image.mode == "RGB"
+    assert result.overlay_image.mode == "RGB"
+    assert result.cam_array.shape == (orig_img.height, orig_img.width)
+    assert float(result.cam_array.min()) >= 0.0
+    assert float(result.cam_array.max()) <= 1.0 + 1e-6
+    assert result.target_class in CLASS_NAMES
+    assert pytest.approx(sum(result.probabilities.values()), abs=1e-4) == 1.0
+    assert len(result.explanation_text) > 20
+=== FILE: tests\test_model.py ===
+"""Tests for NeuroScan AI model architectures on CPU."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from config import NUM_CLASSES
+from models.architecture import (
+    build_model,
+    count_parameters,
+    get_gradcam_target_layer,
+    set_backbone_trainable,
+)
+
+
+@pytest.mark.parametrize("arch", ["mobilenet_v3_small", "resnet18"])
+@pytest.mark.parametrize("img_size", [160, 224])
+def test_model_initialization_and_output_dimensions(arch: str, img_size: int):
+    model = build_model(architecture=arch, num_classes=NUM_CLASSES, pretrained=False)
+    model.eval()
+    x = torch.randn(2, 3, img_size, img_size)
+    with torch.inference_mode():
+        out = model(x)
+    assert out.device.type == "cpu"
+    assert out.shape == (2, NUM_CLASSES)
+
+
+def test_backbone_freeze_unfreeze_and_gradcam_layer():
+    model = build_model(architecture="mobilenet_v3_small", num_classes=NUM_CLASSES, pretrained=False)
+    total_before, trainable_before = count_parameters(model)
+    assert total_before == trainable_before
+
+    set_backbone_trainable(model, "mobilenet_v3_small", trainable=False)
+    _, trainable_frozen = count_parameters(model)
+    assert 0 < trainable_frozen < total_before
+
+    set_backbone_trainable(model, "mobilenet_v3_small", trainable=True)
+    _, trainable_unfrozen = count_parameters(model)
+    assert trainable_unfrozen == total_before
+
+    layer = get_gradcam_target_layer(model, "mobilenet_v3_small")
+    assert layer is not None
+
+
+def test_invalid_architecture_raises():
+    with pytest.raises(ValueError):
+        build_model(architecture="unknown_net", pretrained=False)
+=== FILE: tests\test_prediction.py ===
+"""Tests for NeuroScan AI inference engine and checkpoint handling."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from config import CLASS_NAMES, CLASS_TO_IDX, NUM_CLASSES
+from inference.predictor import MissingCheckpointError, MRIPredictor
+from models.architecture import build_model
+from training.transforms import InvalidImageError
+
+
+@pytest.fixture()
+def dummy_checkpoint(tmp_path: Path) -> Path:
+    model = build_model("mobilenet_v3_small", num_classes=NUM_CLASSES, pretrained=False)
+    ckpt_path = tmp_path / "best_model.pt"
+    torch.save(
+        {
+            "epoch": 3,
+            "architecture": "mobilenet_v3_small",
+            "image_size": 160,
+            "num_classes": NUM_CLASSES,
+            "class_names": list(CLASS_NAMES),
+            "class_to_idx": dict(CLASS_TO_IDX),
+            "dropout": 0.2,
+            "model_state_dict": model.state_dict(),
+        },
+        ckpt_path,
+    )
+    return ckpt_path
+
+
+def _make_sample_png_bytes() -> bytes:
+    arr = np.random.default_rng(7).integers(0, 255, size=(180, 180, 3), dtype=np.uint8)
+    buf = BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_missing_checkpoint_raises(tmp_path: Path):
+    with pytest.raises(MissingCheckpointError):
+        MRIPredictor(checkpoint_path=tmp_path / "does_not_exist.pt")
+
+
+def test_prediction_pipeline_and_probability_normalization(dummy_checkpoint: Path):
+    predictor = MRIPredictor(checkpoint_path=dummy_checkpoint)
+    assert predictor.device.type == "cpu"
+    assert predictor.checkpoint_epoch == 3
+
+    png_bytes = _make_sample_png_bytes()
+    result = predictor.predict(png_bytes, filename="brain_slice.png")
+
+    assert result.predicted_class in CLASS_NAMES
+    assert 0.0 <= result.confidence <= 1.0
+    assert result.original_size == (180, 180)
+    assert result.model_input_size == 160
+    assert result.inference_time_ms >= 0.0
+
+    prob_sum = sum(result.probabilities.values())
+    assert pytest.approx(prob_sum, abs=1e-4) == 1.0
+    assert all(0.0 <= p <= 1.0 for p in result.probabilities.values())
+
+
+def test_prediction_rejects_invalid_extension_and_corrupted_bytes(dummy_checkpoint: Path):
+    predictor = MRIPredictor(checkpoint_path=dummy_checkpoint)
+
+    with pytest.raises(InvalidImageError):
+        predictor.predict(_make_sample_png_bytes(), filename="report.pdf")
+
+    with pytest.raises(InvalidImageError):
+        predictor.predict(b"corrupted-jpeg-payload", filename="broken.jpg")
+=== FILE: training\dataset.py ===
+"""Memory-efficient PyTorch Dataset and DataLoader factory for Brain MRI splits."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from config import CLASS_NAMES, CLASS_TO_IDX, PROJECT_ROOT, SPLITS_CSV_PATH
+from training.transforms import get_eval_transforms, get_train_transforms, load_rgb_image
+
+
+class BrainMRIDataset(Dataset):
+    """Lazy-loading PyTorch Dataset backed by a split CSV manifest.
+
+    Reads one image from disk per __getitem__ call so the full dataset
+    is never loaded into system RAM.
+    """
+
+    def __init__(
+        self,
+        splits_csv: Path = SPLITS_CSV_PATH,
+        split: str = "train",
+        transform: Optional[Callable] = None,
+        project_root: Path = PROJECT_ROOT,
+    ) -> None:
+        if split not in {"train", "val", "test"}:
+            raise ValueError(f"Invalid split '{split}'. Expected 'train', 'val', or 'test'.")
+        if not Path(splits_csv).exists():
+            raise FileNotFoundError(
+                f"Splits manifest not found at {splits_csv}. "
+                "Run 'python training/inspect_dataset.py' first."
+            )
+
+        df = pd.read_csv(splits_csv)
+        required_cols = {"relative_path", "class_name", "split"}
+        missing_cols = required_cols - set(df.columns)
+        if missing_cols:
+            raise ValueError(f"Splits CSV is missing required columns: {sorted(missing_cols)}")
+
+        subset = df[df["split"] == split].reset_index(drop=True)
+        if subset.empty:
+            raise ValueError(f"No samples found for split='{split}' in {splits_csv}.")
+
+        self.project_root = Path(project_root)
+        self.split = split
+        self.transform = transform
+        self.samples: list[Tuple[Path, int]] = []
+
+        for _, row in subset.iterrows():
+            rel_path = Path(str(row["relative_path"]))
+            abs_path = rel_path if rel_path.is_absolute() else (self.project_root / rel_path)
+            cls_name = str(row["class_name"])
+            if cls_name not in CLASS_TO_IDX:
+                raise ValueError(f"Unknown class '{cls_name}' in {splits_csv}.")
+            self.samples.append((abs_path, CLASS_TO_IDX[cls_name]))
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
+        img_path, label = self.samples[idx]
+        image = load_rgb_image(img_path)
+        if self.transform is not None:
+            tensor = self.transform(image)
+        else:
+            tensor = get_eval_transforms()(image)
+        return tensor, label
+
+    def get_class_counts(self) -> dict[str, int]:
+        """Return sample counts per canonical class in this split."""
+        counts = {cls_name: 0 for cls_name in CLASS_NAMES}
+        for _, label in self.samples:
+            counts[CLASS_NAMES[label]] += 1
+        return counts
+
+    def compute_class_weights(self) -> torch.Tensor:
+        """Compute inverse-frequency balanced class weights for CrossEntropyLoss."""
+        counts = np.array([self.get_class_counts()[c] for c in CLASS_NAMES], dtype=np.float64)
+        counts = np.maximum(counts, 1.0)
+        total = counts.sum()
+        weights = total / (len(CLASS_NAMES) * counts)
+        return torch.tensor(weights, dtype=torch.float32)
+
+
+def create_dataloaders(
+    splits_csv: Path = SPLITS_CSV_PATH,
+    image_size: int = 224,
+    batch_size: int = 8,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+) -> Tuple[DataLoader, DataLoader, DataLoader, BrainMRIDataset]:
+    """Create train, validation, and test DataLoaders with Windows-safe settings."""
+    train_ds = BrainMRIDataset(
+        splits_csv=splits_csv,
+        split="train",
+        transform=get_train_transforms(image_size=image_size),
+    )
+    val_ds = BrainMRIDataset(
+        splits_csv=splits_csv,
+        split="val",
+        transform=get_eval_transforms(image_size=image_size),
+    )
+    test_ds = BrainMRIDataset(
+        splits_csv=splits_csv,
+        split="test",
+        transform=get_eval_transforms(image_size=image_size),
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    return train_loader, val_loader, test_loader, train_ds
+=== FILE: training\download_dataset.py ===
+"""Optional dataset download helper for NeuroScan AI.
+
+Attempts to fetch the public Kaggle Brain Tumor MRI Dataset
+(masoudnickparvar/brain-tumor-mri-dataset) directly into D:\\...\\data\\raw
+without touching the C: drive. If Kaggle requires authentication, clear
+manual setup instructions are printed.
+"""
+
+from __future__ import annotations
+
+import sys
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_DIR))
+
+from config import DATASET_INFO, RAW_DATA_DIR, TMP_DIR
+from utils.logging_config import get_logger
+
+logger = get_logger("download_dataset")
+
+KAGGLE_DIRECT_ZIP_URL = (
+    "https://www.kaggle.com/api/v1/datasets/download/masoudnickparvar/brain-tumor-mri-dataset"
+)
+
+
+def download_kaggle_dataset(target_dir: Path = RAW_DATA_DIR) -> bool:
+    """Download and extract the Kaggle Brain Tumor MRI dataset into target_dir."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    archive_path = TMP_DIR / "brain-tumor-mri-dataset.zip"
+
+    logger.info("Attempting download from %s ...", KAGGLE_DIRECT_ZIP_URL)
+    req = urllib.request.Request(
+        KAGGLE_DIRECT_ZIP_URL,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            if "zip" not in content_type.lower() and "octet-stream" not in content_type.lower():
+                logger.warning("Unexpected content type (%s); Kaggle may require login.", content_type)
+            with open(archive_path, "wb") as out_file:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
+    except urllib.error.HTTPError as exc:
+        logger.error("HTTP error %s while downloading dataset: %s", exc.code, exc.reason)
+        return False
+    except Exception as exc:
+        logger.error("Dataset download failed: %s", exc)
+        return False
+
+    if not zipfile.is_zipfile(archive_path):
+        logger.error("Downloaded file is not a valid ZIP archive (Kaggle authentication may be required).")
+        archive_path.unlink(missing_ok=True)
+        return False
+
+    logger.info("Extracting archive into %s ...", target_dir)
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        zf.extractall(target_dir)
+
+    archive_path.unlink(missing_ok=True)
+    logger.info("Dataset extracted successfully into %s", target_dir)
+    return True
+
+
+def main() -> int:
+    ok = download_kaggle_dataset()
+    if ok:
+        print(f"Dataset downloaded and extracted to: {RAW_DATA_DIR}")
+        print("Next step: python training/inspect_dataset.py")
+        return 0
+
+    print("\nAutomatic Kaggle download unavailable or requires authentication.")
+    print("Manual placement instructions:")
+    print(f"1. Visit: {DATASET_INFO['url']}")
+    print("2. Download the dataset ZIP archive directly to your D: drive.")
+    print(f"3. Extract 'Training' and 'Testing' folders into: {RAW_DATA_DIR}")
+    print("4. Run: python training/inspect_dataset.py")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+=== FILE: training\evaluate.py ===
+"""Independent test-set evaluation script for NeuroScan AI.
+
+Run:
+    python training/evaluate.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import List
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_DIR))
+
+from config import (
+    BEST_MODEL_PATH,
+    CLASS_DISPLAY_NAMES,
+    CLASS_NAMES,
+    CONFUSION_MATRIX_CSV,
+    CONFUSION_MATRIX_PNG,
+    DEFAULT_TRAINING_CONFIG,
+    EVALUATION_METRICS_JSON,
+    NUM_CLASSES,
+    PER_CLASS_METRICS_CSV,
+    PER_CLASS_METRICS_PNG,
+    ROC_CURVES_PNG,
+    ROC_DATA_JSON,
+    SPLITS_CSV_PATH,
+)
+from models.architecture import build_model, get_architecture_summary
+from training.dataset import BrainMRIDataset
+from training.transforms import get_eval_transforms
+from utils.logging_config import get_logger
+from utils.metrics import compute_classification_metrics
+from utils.reproducibility import get_cpu_device
+from utils.visualization import (
+    save_confusion_matrix_plot,
+    save_per_class_metrics_plot,
+    save_roc_curves_plot,
+)
+
+logger = get_logger("evaluate")
+
+
+def evaluate_model(
+    checkpoint_path: Path = BEST_MODEL_PATH,
+    splits_csv: Path = SPLITS_CSV_PATH,
+    batch_size: int = DEFAULT_TRAINING_CONFIG.batch_size,
+) -> dict:
+    """Evaluate a trained checkpoint on the strictly held-out test split."""
+    if not Path(checkpoint_path).exists():
+        raise FileNotFoundError(
+            f"Model checkpoint not found at {checkpoint_path}. "
+            "Run 'python training/train.py' first."
+        )
+
+    device = get_cpu_device()
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    architecture = ckpt.get("architecture", DEFAULT_TRAINING_CONFIG.architecture)
+    image_size = int(ckpt.get("image_size", DEFAULT_TRAINING_CONFIG.image_size))
+    dropout = float(ckpt.get("dropout", DEFAULT_TRAINING_CONFIG.dropout))
+    class_names = list(ckpt.get("class_names", CLASS_NAMES))
+
+    model = build_model(
+        architecture=architecture,
+        num_classes=len(class_names),
+        pretrained=False,
+        dropout=dropout,
+    ).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    test_ds = BrainMRIDataset(
+        splits_csv=splits_csv,
+        split="test",
+        transform=get_eval_transforms(image_size=image_size),
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=DEFAULT_TRAINING_CONFIG.num_workers,
+        pin_memory=False,
+    )
+
+    y_true: List[int] = []
+    y_pred: List[int] = []
+    prob_batches: List[np.ndarray] = []
+
+    start_time = time.perf_counter()
+    with torch.inference_mode():
+        for images, targets in tqdm(test_loader, desc="Evaluating [Test]", leave=False):
+            images = images.to(device)
+            logits = model(images)
+            probs = torch.softmax(logits, dim=1).cpu().numpy()
+            preds = np.argmax(probs, axis=1)
+
+            prob_batches.append(probs)
+            y_pred.extend(preds.tolist())
+            y_true.extend(targets.numpy().tolist())
+
+    eval_seconds = round(time.perf_counter() - start_time, 3)
+    y_prob = np.vstack(prob_batches)
+
+    summary, per_class_rows, cm, roc_data = compute_classification_metrics(
+        y_true=y_true,
+        y_pred=y_pred,
+        y_prob=y_prob,
+        class_names=class_names,
+        display_names=CLASS_DISPLAY_NAMES,
+    )
+
+    arch_summary = get_architecture_summary(model, architecture)
+    display_labels = [CLASS_DISPLAY_NAMES.get(c, c) for c in class_names]
+
+    full_report = {
+        "checkpoint_path": str(checkpoint_path),
+        "checkpoint_epoch": int(ckpt.get("epoch", 0)),
+        "image_size": image_size,
+        "evaluation_seconds": eval_seconds,
+        "avg_inference_ms_per_image": round((eval_seconds * 1000.0) / max(1, len(y_true)), 2),
+        "model_summary": arch_summary,
+        "overall_metrics": summary,
+        "per_class_metrics": per_class_rows,
+        "confusion_matrix": {
+            "labels": display_labels,
+            "matrix": cm.tolist(),
+        },
+    }
+
+    # Save JSON and CSV outputs
+    EVALUATION_METRICS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    with open(EVALUATION_METRICS_JSON, "w", encoding="utf-8") as f:
+        json.dump(full_report, f, indent=2)
+
+    pd.DataFrame(per_class_rows).to_csv(PER_CLASS_METRICS_CSV, index=False)
+    cm_df = pd.DataFrame(cm, index=display_labels, columns=display_labels)
+    cm_df.to_csv(CONFUSION_MATRIX_CSV)
+
+    with open(ROC_DATA_JSON, "w", encoding="utf-8") as f:
+        json.dump(roc_data, f, indent=2)
+
+    # Save static high-resolution charts
+    save_confusion_matrix_plot(cm, display_labels, CONFUSION_MATRIX_PNG)
+    save_roc_curves_plot(roc_data, ROC_CURVES_PNG)
+    save_per_class_metrics_plot(per_class_rows, PER_CLASS_METRICS_PNG)
+
+    logger.info(
+        "Evaluation complete | Accuracy=%.2f%% | Macro F1=%.4f | Weighted F1=%.4f | Saved to %s",
+        summary["accuracy"] * 100.0,
+        summary["macro_f1"],
+        summary["weighted_f1"],
+        EVALUATION_METRICS_JSON,
+    )
+    return full_report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Evaluate NeuroScan AI model on independent test split.")
+    parser.add_argument("--checkpoint", type=Path, default=BEST_MODEL_PATH)
+    parser.add_argument("--splits-csv", type=Path, default=SPLITS_CSV_PATH)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_TRAINING_CONFIG.batch_size)
+    args = parser.parse_args()
+
+    try:
+        report = evaluate_model(
+            checkpoint_path=args.checkpoint,
+            splits_csv=args.splits_csv,
+            batch_size=args.batch_size,
+        )
+        print("\nTest Set Evaluation Summary:")
+        print(json.dumps(report["overall_metrics"], indent=2))
+        return 0
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        print(f"\n[ERROR] {exc}")
+        return 1
+    except Exception as exc:
+        logger.exception("Evaluation failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+=== FILE: training\inspect_dataset.py ===
+"""Dataset inspection, validation, duplicate-aware splitting, and reporting script.
+
+Run:
+    python training/inspect_dataset.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from PIL import Image, UnidentifiedImageError
+from sklearn.model_selection import StratifiedGroupKFold
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_DIR))
+
+from config import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    CLASS_DISPLAY_NAMES,
+    CLASS_FOLDER_ALIASES,
+    CLASS_NAMES,
+    CLASS_TO_IDX,
+    DATASET_CLASS_DIST_PNG,
+    DATASET_INFO,
+    DATASET_REPORT_JSON,
+    DATASET_SAMPLES_GRID,
+    DEDUP_REPORT_CSV_PATH,
+    DEFAULT_TRAINING_CONFIG,
+    PROJECT_ROOT,
+    RAW_DATA_DIR,
+    SPLITS_CSV_PATH,
+)
+from utils.logging_config import get_logger
+from utils.reproducibility import set_seed
+from utils.visualization import save_class_distribution_chart, save_sample_images_grid
+
+logger = get_logger("inspect_dataset")
+
+
+def _compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_dhash(img: Image.Image, hash_size: int = 8) -> str:
+    """Compute a 64-bit perceptual difference hash on a grayscale resized image."""
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    pixels = np.asarray(gray, dtype=np.int16)
+    diff = pixels[:, 1:] > pixels[:, :-1]
+    bits = "".join("1" if val else "0" for val in diff.flatten())
+    return f"{int(bits, 2):016x}"
+
+
+def _extract_patient_id(filename: str) -> Optional[str]:
+    """Attempt to extract an explicit patient ID if present in filename."""
+    match = re.search(r"(?:patient|pid|subj)[_-]?(\d{2,})", filename, re.IGNORECASE)
+    if match:
+        return f"pid_{match.group(1)}"
+    return None
+
+
+def _normalize_class_folder(folder_name: str) -> Optional[str]:
+    key = folder_name.strip().lower().replace("-", "_")
+    return CLASS_FOLDER_ALIASES.get(key)
+
+
+def discover_raw_images(raw_dir: Path) -> List[Tuple[Path, str, str]]:
+    """Discover candidate image files mapped to canonical class names and original split."""
+    discovered: List[Tuple[Path, str, str]] = []
+    if not raw_dir.exists():
+        return discovered
+
+    for path in sorted(raw_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+            continue
+        # Inspect parent folder(s) to find class name and optional Training/Testing folder
+        rel_parts = path.relative_to(raw_dir).parts
+        cls_name: Optional[str] = None
+        orig_split = "unspecified"
+        for part in reversed(rel_parts[:-1]):
+            norm = _normalize_class_folder(part)
+            if norm is not None and cls_name is None:
+                cls_name = norm
+            elif part.lower() in {"training", "train"}:
+                orig_split = "Training"
+            elif part.lower() in {"testing", "test"}:
+                orig_split = "Testing"
+        if cls_name is not None:
+            discovered.append((path, cls_name, orig_split))
+    return discovered
+
+
+def _assign_group_stratified_splits(
+    df: pd.DataFrame,
+    train_ratio: float,
+    val_ratio: float,
+    test_ratio: float,
+    seed: int,
+) -> pd.Series:
+    """Assign train/val/test splits preserving group integrity and class balance."""
+    if not np.isclose(train_ratio + val_ratio + test_ratio, 1.0, atol=1e-4):
+        raise ValueError("train_ratio + val_ratio + test_ratio must equal 1.0")
+
+    n_samples = len(df)
+    if n_samples < 12:
+        raise ValueError(f"Too few valid samples ({n_samples}) to form train/val/test splits.")
+
+    groups = df["group_id"].to_numpy()
+    y = df["class_idx"].to_numpy()
+
+    # Cap n_folds by the smallest number of distinct groups in any class so every fold is valid
+    min_class_groups = int(df.groupby("class_idx")["group_id"].nunique().min())
+    n_folds = min(20, max(3, min_class_groups))
+    if min_class_groups < 3:
+        raise ValueError(
+            f"Each class needs at least 3 distinct image groups to split into train/val/test (found {min_class_groups})."
+        )
+    sgkf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    fold_indices = np.zeros(n_samples, dtype=int)
+    for fold_id, (_, test_idx) in enumerate(sgkf.split(np.zeros(n_samples), y, groups)):
+        fold_indices[test_idx] = fold_id
+
+    test_folds = max(1, round(test_ratio * n_folds))
+    val_folds = max(1, round(val_ratio * n_folds))
+    if test_folds + val_folds >= n_folds:
+        test_folds = 1
+        val_folds = 1
+
+    split_labels = []
+    for f_id in fold_indices:
+        if f_id < test_folds:
+            split_labels.append("test")
+        elif f_id < test_folds + val_folds:
+            split_labels.append("val")
+        else:
+            split_labels.append("train")
+
+    return pd.Series(split_labels, index=df.index)
+
+
+def inspect_and_split_dataset(
+    raw_dir: Path = RAW_DATA_DIR,
+    splits_csv: Path = SPLITS_CSV_PATH,
+    report_json: Path = DATASET_REPORT_JSON,
+    seed: int = DEFAULT_TRAINING_CONFIG.seed,
+) -> dict:
+    """Inspect raw Brain MRI images, validate integrity, detect duplicates, and create splits."""
+    set_seed(seed)
+    logger.info("Inspecting dataset under: %s", raw_dir)
+
+    candidates = discover_raw_images(raw_dir)
+    if not candidates:
+        raise FileNotFoundError(
+            f"No valid MRI dataset folders found in '{raw_dir}'.\n"
+            "Expected 4 class directories (glioma, meningioma, pituitary, notumor) "
+            "either directly under data/raw/ or inside Training/ and Testing/ subfolders.\n"
+            f"Download from: {DATASET_INFO['url']}"
+        )
+
+    records: List[dict] = []
+    corrupted: List[dict] = []
+    format_counter: Counter[str] = Counter()
+    mode_counter: Counter[str] = Counter()
+    dim_counter: Counter[str] = Counter()
+    widths: List[int] = []
+    heights: List[int] = []
+    samples_by_class: Dict[str, List[Path]] = defaultdict(list)
+
+    for img_path, cls_name, orig_split in candidates:
+        try:
+            with Image.open(img_path) as opened:
+                opened.verify()
+            with Image.open(img_path) as opened:
+                opened.load()
+                fmt = (opened.format or img_path.suffix.lstrip(".")).upper()
+                mode = opened.mode
+                w, h = opened.size
+                dhash = _compute_dhash(opened)
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+            corrupted.append({"path": str(img_path), "error": str(exc)})
+            continue
+
+        sha256 = _compute_sha256(img_path)
+        patient_id = _extract_patient_id(img_path.name)
+        group_id = patient_id if patient_id is not None else f"phash_{dhash}"
+
+        format_counter[fmt] += 1
+        mode_counter[mode] += 1
+        dim_counter[f"{w}x{h}"] += 1
+        widths.append(w)
+        heights.append(h)
+
+        if len(samples_by_class[cls_name]) < 4:
+            samples_by_class[cls_name].append(img_path)
+
+        try:
+            rel_path = img_path.relative_to(PROJECT_ROOT).as_posix()
+        except ValueError:
+            rel_path = str(img_path)
+
+        records.append(
+            {
+                "filepath": str(img_path),
+                "relative_path": rel_path,
+                "class_name": cls_name,
+                "class_idx": CLASS_TO_IDX[cls_name],
+                "original_split": orig_split,
+                "width": w,
+                "height": h,
+                "format": fmt,
+                "mode": mode,
+                "sha256": sha256,
+                "phash": dhash,
+                "patient_id": patient_id or "",
+                "group_id": group_id,
+            }
+        )
+
+    if not records:
+        raise RuntimeError(f"All {len(candidates)} discovered images failed integrity validation.")
+
+    df = pd.DataFrame(records)
+
+    # Duplicate & cross-label conflict analysis
+    exact_dup_groups = df.groupby("sha256").filter(lambda g: len(g) > 1)
+    phash_dup_groups = df.groupby("phash").filter(lambda g: len(g) > 1)
+    exact_duplicate_extra_files = int(len(df) - df["sha256"].nunique())
+    near_duplicate_extra_files = int(len(df) - df["phash"].nunique())
+
+    cross_split_leakage_candidates = 0
+    if "Training" in df["original_split"].values and "Testing" in df["original_split"].values:
+        orig_splits_per_phash = df.groupby("phash")["original_split"].nunique()
+        cross_split_leakage_candidates = int((orig_splits_per_phash > 1).sum())
+
+    # Check if any phash group spans multiple classes (ambiguous labels)
+    conflicting_groups = df.groupby("phash")["class_name"].nunique()
+    conflicting_phash = set(conflicting_groups[conflicting_groups > 1].index)
+    removed_conflicts = int(df["phash"].isin(conflicting_phash).sum())
+    if conflicting_phash:
+        logger.warning(
+            "Removing %d images across %d perceptual-hash groups with conflicting class labels.",
+            removed_conflicts,
+            len(conflicting_phash),
+        )
+        df = df[~df["phash"].isin(conflicting_phash)].reset_index(drop=True)
+
+    # Deduplicate exact byte-identical files before splitting to prevent bias
+    before_dedup = len(df)
+    df = df.drop_duplicates(subset=["sha256"], keep="first").reset_index(drop=True)
+    exact_duplicates_removed = before_dedup - len(df)
+
+    # Save duplicate report for transparency
+    DEDUP_REPORT_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not phash_dup_groups.empty:
+        phash_dup_groups.sort_values("phash").to_csv(DEDUP_REPORT_CSV_PATH, index=False)
+
+    # Perform duplicate-aware / patient-aware stratified split (70 / 15 / 15)
+    df["split"] = _assign_group_stratified_splits(
+        df,
+        train_ratio=DEFAULT_TRAINING_CONFIG.train_ratio,
+        val_ratio=DEFAULT_TRAINING_CONFIG.val_ratio,
+        test_ratio=DEFAULT_TRAINING_CONFIG.test_ratio,
+        seed=seed,
+    )
+
+    splits_csv.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(splits_csv, index=False)
+
+    # Verify zero group leakage across splits
+    group_splits = df.groupby("group_id")["split"].nunique()
+    leaked_groups = int((group_splits > 1).sum())
+
+    # Aggregate statistics
+    class_counts = {c: int((df["class_name"] == c).sum()) for c in CLASS_NAMES}
+    total_valid = len(df)
+    class_distribution_pct = {
+        c: round((class_counts[c] / total_valid) * 100.0, 2) if total_valid else 0.0
+        for c in CLASS_NAMES
+    }
+
+    split_counts: Dict[str, Dict[str, int]] = {}
+    for sp in ("train", "val", "test"):
+        sub = df[df["split"] == sp]
+        split_counts[sp] = {
+            "total": int(len(sub)),
+            "by_class": {c: int((sub["class_name"] == c).sum()) for c in CLASS_NAMES},
+        }
+
+    patient_ids_found = int((df["patient_id"] != "").sum())
+
+    report = {
+        "dataset_info": DATASET_INFO,
+        "raw_directory": str(raw_dir),
+        "splits_csv": str(splits_csv),
+        "total_discovered_files": len(candidates),
+        "corrupted_images_count": len(corrupted),
+        "corrupted_images": corrupted[:50],
+        "exact_duplicates_detected": exact_duplicate_extra_files,
+        "exact_duplicates_removed": exact_duplicates_removed,
+        "near_duplicate_images_extra": near_duplicate_extra_files,
+        "cross_original_split_duplicate_groups": cross_split_leakage_candidates,
+        "conflicting_label_images_removed": removed_conflicts,
+        "total_valid_images": total_valid,
+        "images_per_class": class_counts,
+        "class_distribution_percent": class_distribution_pct,
+        "display_names": CLASS_DISPLAY_NAMES,
+        "split_strategy": (
+            "Patient-level StratifiedGroupKFold"
+            if patient_ids_found == total_valid
+            else "Perceptual-hash (dHash) group-aware StratifiedGroupKFold (70% train / 15% val / 15% test)"
+        ),
+        "patient_identifiers_found": patient_ids_found,
+        "leaked_groups_across_splits": leaked_groups,
+        "split_counts": split_counts,
+        "image_formats": dict(format_counter),
+        "image_color_modes": dict(mode_counter),
+        "dimensions_summary": {
+            "min_width": int(min(widths)),
+            "max_width": int(max(widths)),
+            "mean_width": round(float(np.mean(widths)), 1),
+            "min_height": int(min(heights)),
+            "max_height": int(max(heights)),
+            "mean_height": round(float(np.mean(heights)), 1),
+            "top_resolutions": dict(dim_counter.most_common(10)),
+        },
+        "limitations": [
+            "Public Kaggle MRI releases do not provide verified patient identifiers across all slices; "
+            "near-duplicate perceptual hash grouping mitigates slice leakage, but multiple distinct slices "
+            "from the same scan may still exist if visually dissimilar.",
+            "The dataset aggregates multiple heterogeneous public sources (Figshare, SARTAJ, Br35H) "
+            "with varying image resolutions, contrast windowing, and scanner protocols.",
+            "2D slice-level MRI classification lacks 3D volumetric context and clinical patient history.",
+            "Original Kaggle Testing/Training directories can share near-duplicates; therefore NeuroScan AI "
+            "performs exact deduplication and group-aware re-splitting with a strictly isolated test partition.",
+        ],
+    }
+
+    report_json.parent.mkdir(parents=True, exist_ok=True)
+    with open(report_json, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    save_class_distribution_chart(class_counts, DATASET_CLASS_DIST_PNG)
+    save_sample_images_grid(samples_by_class, DATASET_SAMPLES_GRID, samples_per_class=3)
+
+    logger.info("Dataset inspection complete: %d valid images saved to %s", total_valid, splits_csv)
+    logger.info("Validation report written to: %s", report_json)
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect Brain MRI dataset and create reproducible splits.")
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DATA_DIR, help="Path to raw MRI dataset root.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_TRAINING_CONFIG.seed, help="Random seed.")
+    args = parser.parse_args()
+
+    try:
+        report = inspect_and_split_dataset(raw_dir=args.raw_dir, seed=args.seed)
+        print(f"\nTotal valid images: {report['total_valid_images']}")
+        print("Images per class:", report["images_per_class"])
+        print("Split counts:", {k: v["total"] for k, v in report["split_counts"].items()})
+        print(f"Report saved to: {DATASET_REPORT_JSON}")
+        return 0
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        print("\n[DATASET NOT FOUND]")
+        print(exc)
+        print("\nLocal setup instructions:")
+        print(f"1. Download the dataset from {DATASET_INFO['url']}")
+        print(f"2. Extract Training/ and Testing/ (or the 4 class folders) into: {args.raw_dir}")
+        print("3. Re-run: python training/inspect_dataset.py")
+        return 1
+    except Exception as exc:
+        logger.exception("Dataset inspection failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+=== FILE: training\train.py ===
+"""CPU-optimized training script for NeuroScan AI with checkpointing and early stopping.
+
+Run:
+    python training/train.py
+    python training/train.py --epochs 15 --batch-size 8 --img-size 224
+    python training/train.py --resume
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import psutil
+import torch
+import torch.nn as nn
+from sklearn.metrics import f1_score
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from tqdm import tqdm
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_DIR))
+
+from config import (
+    BEST_MODEL_PATH,
+    CLASS_NAMES,
+    CLASS_TO_IDX,
+    DEFAULT_TRAINING_CONFIG,
+    LAST_CHECKPOINT_PATH,
+    NUM_CLASSES,
+    SPLITS_CSV_PATH,
+    TRAINING_CURVES_PNG,
+    TRAINING_HISTORY_CSV,
+    TRAINING_HISTORY_JSON,
+)
+from models.architecture import build_model, count_parameters, set_backbone_trainable
+from training.dataset import create_dataloaders
+from utils.logging_config import get_logger
+from utils.reproducibility import get_cpu_device, set_seed
+from utils.visualization import save_training_curves
+
+logger = get_logger("train")
+
+
+def _get_memory_stats_mb() -> Dict[str, float]:
+    proc = psutil.Process()
+    rss_mb = proc.memory_info().rss / (1024.0 ** 2)
+    vm = psutil.virtual_memory()
+    return {
+        "process_rss_mb": round(rss_mb, 1),
+        "system_ram_used_pct": round(float(vm.percent), 1),
+        "system_ram_available_mb": round(vm.available / (1024.0 ** 2), 1),
+    }
+
+
+def _run_epoch(
+    model: nn.Module,
+    loader: torch.utils.data.DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    desc: str = "Train",
+) -> tuple[float, float, float]:
+    is_train = optimizer is not None
+    model.train(is_train)
+
+    total_loss = 0.0
+    total_samples = 0
+    all_preds: List[int] = []
+    all_targets: List[int] = []
+
+    context = torch.enable_grad() if is_train else torch.inference_mode()
+    with context:
+        for images, targets in tqdm(loader, desc=desc, leave=False):
+            images = images.to(device)
+            targets = targets.to(device)
+
+            if is_train:
+                optimizer.zero_grad(set_to_none=True)
+
+            logits = model(images)
+            loss = criterion(logits, targets)
+
+            if is_train:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                optimizer.step()
+
+            batch_size = targets.size(0)
+            total_loss += float(loss.item()) * batch_size
+            total_samples += batch_size
+
+            preds = logits.argmax(dim=1).detach().cpu().tolist()
+            all_preds.extend(preds)
+            all_targets.extend(targets.detach().cpu().tolist())
+
+    avg_loss = total_loss / max(1, total_samples)
+    correct = sum(int(p == t) for p, t in zip(all_preds, all_targets))
+    accuracy = correct / max(1, total_samples)
+    macro_f1 = float(f1_score(all_targets, all_preds, average="macro", zero_division=0))
+    return avg_loss, accuracy, macro_f1
+
+
+def _save_history_artifacts(history: List[dict]) -> None:
+    TRAINING_HISTORY_JSON.parent.mkdir(parents=True, exist_ok=True)
+    with open(TRAINING_HISTORY_JSON, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+    pd.DataFrame(history).to_csv(TRAINING_HISTORY_CSV, index=False)
+    save_training_curves(history, TRAINING_CURVES_PNG)
+
+
+def train_model(
+    splits_csv: Path = SPLITS_CSV_PATH,
+    architecture: str = DEFAULT_TRAINING_CONFIG.architecture,
+    image_size: int = DEFAULT_TRAINING_CONFIG.image_size,
+    batch_size: int = DEFAULT_TRAINING_CONFIG.batch_size,
+    epochs: int = DEFAULT_TRAINING_CONFIG.epochs,
+    learning_rate: float = DEFAULT_TRAINING_CONFIG.learning_rate,
+    weight_decay: float = DEFAULT_TRAINING_CONFIG.weight_decay,
+    patience: int = DEFAULT_TRAINING_CONFIG.early_stopping_patience,
+    freeze_backbone_epochs: int = DEFAULT_TRAINING_CONFIG.freeze_backbone_epochs,
+    pretrained: bool = DEFAULT_TRAINING_CONFIG.pretrained,
+    use_class_weights: bool = True,
+    resume: bool = False,
+    seed: int = DEFAULT_TRAINING_CONFIG.seed,
+) -> dict:
+    """Train Brain MRI classifier on CPU with checkpointing, early stopping, and resume."""
+    set_seed(seed)
+    device = get_cpu_device()
+
+    logger.info(
+        "Starting training | arch=%s | img_size=%d | batch_size=%d | epochs=%d | device=%s",
+        architecture,
+        image_size,
+        batch_size,
+        epochs,
+        device,
+    )
+
+    train_loader, val_loader, _, train_ds = create_dataloaders(
+        splits_csv=splits_csv,
+        image_size=image_size,
+        batch_size=batch_size,
+        num_workers=DEFAULT_TRAINING_CONFIG.num_workers,
+        pin_memory=DEFAULT_TRAINING_CONFIG.pin_memory,
+    )
+
+    model = build_model(
+        architecture=architecture,
+        num_classes=NUM_CLASSES,
+        pretrained=pretrained,
+        dropout=DEFAULT_TRAINING_CONFIG.dropout,
+    ).to(device)
+
+    if use_class_weights:
+        class_weights = train_ds.compute_class_weights().to(device)
+        logger.info("Using balanced class weights: %s", [round(float(w), 3) for w in class_weights])
+    else:
+        class_weights = None
+
+    criterion = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=2)
+
+    start_epoch = 1
+    best_val_f1 = -1.0
+    best_val_loss = float("inf")
+    best_val_acc = 0.0
+    epochs_without_improvement = 0
+    history: List[dict] = []
+
+    if resume and LAST_CHECKPOINT_PATH.exists():
+        logger.info("Resuming training from checkpoint: %s", LAST_CHECKPOINT_PATH)
+        ckpt = torch.load(LAST_CHECKPOINT_PATH, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        best_val_f1 = float(ckpt.get("best_val_f1", -1.0))
+        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        best_val_acc = float(ckpt.get("best_val_acc", 0.0))
+        epochs_without_improvement = int(ckpt.get("epochs_without_improvement", 0))
+        history = list(ckpt.get("history", []))
+        logger.info("Resumed at epoch %d (best_val_f1=%.4f)", start_epoch, best_val_f1)
+    elif resume:
+        logger.warning("--resume requested, but no checkpoint found at %s. Starting fresh.", LAST_CHECKPOINT_PATH)
+
+    BEST_MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    training_start = time.perf_counter()
+
+    for epoch in range(start_epoch, epochs + 1):
+        epoch_start = time.perf_counter()
+
+        # Optional staged transfer learning: freeze backbone for initial warmup epochs
+        if freeze_backbone_epochs > 0 and epoch <= freeze_backbone_epochs:
+            set_backbone_trainable(model, architecture, trainable=False)
+        else:
+            set_backbone_trainable(model, architecture, trainable=True)
+
+        total_params, trainable_params = count_parameters(model)
+        current_lr = optimizer.param_groups[0]["lr"]
+
+        train_loss, train_acc, train_f1 = _run_epoch(
+            model,
+            train_loader,
+            criterion,
+            device,
+            optimizer=optimizer,
+            desc=f"Epoch {epoch}/{epochs} [Train]",
+        )
+        val_loss, val_acc, val_f1 = _run_epoch(
+            model,
+            val_loader,
+            criterion,
+            device,
+            optimizer=None,
+            desc=f"Epoch {epoch}/{epochs} [Val]",
+        )
+
+        scheduler.step(val_loss)
+        epoch_seconds = round(time.perf_counter() - epoch_start, 2)
+        mem = _get_memory_stats_mb()
+
+        epoch_record = {
+            "epoch": epoch,
+            "train_loss": round(train_loss, 5),
+            "val_loss": round(val_loss, 5),
+            "train_acc": round(train_acc, 5),
+            "val_acc": round(val_acc, 5),
+            "train_macro_f1": round(train_f1, 5),
+            "val_macro_f1": round(val_f1, 5),
+            "lr": float(current_lr),
+            "epoch_seconds": epoch_seconds,
+            "trainable_params": trainable_params,
+            "total_params": total_params,
+            "process_rss_mb": mem["process_rss_mb"],
+            "system_ram_used_pct": mem["system_ram_used_pct"],
+        }
+        history.append(epoch_record)
+
+        logger.info(
+            "Epoch %02d/%02d | train_loss=%.4f val_loss=%.4f | train_acc=%.2f%% val_acc=%.2f%% | "
+            "val_f1=%.4f | time=%.1fs | RSS=%.1fMB",
+            epoch,
+            epochs,
+            train_loss,
+            val_loss,
+            train_acc * 100.0,
+            val_acc * 100.0,
+            val_f1,
+            epoch_seconds,
+            mem["process_rss_mb"],
+        )
+
+        improved = (val_f1 > best_val_f1 + DEFAULT_TRAINING_CONFIG.min_delta) or (
+            abs(val_f1 - best_val_f1) <= DEFAULT_TRAINING_CONFIG.min_delta
+            and val_loss < best_val_loss - DEFAULT_TRAINING_CONFIG.min_delta
+        )
+
+        if improved:
+            best_val_f1 = val_f1
+            best_val_loss = val_loss
+            best_val_acc = val_acc
+            epochs_without_improvement = 0
+            best_payload = {
+                "epoch": epoch,
+                "architecture": architecture,
+                "image_size": image_size,
+                "num_classes": NUM_CLASSES,
+                "class_names": list(CLASS_NAMES),
+                "class_to_idx": dict(CLASS_TO_IDX),
+                "dropout": DEFAULT_TRAINING_CONFIG.dropout,
+                "best_val_f1": best_val_f1,
+                "best_val_loss": best_val_loss,
+                "best_val_acc": best_val_acc,
+                "model_state_dict": model.state_dict(),
+                "history": history,
+            }
+            torch.save(best_payload, BEST_MODEL_PATH)
+            logger.info("Saved new best checkpoint to %s (val_f1=%.4f)", BEST_MODEL_PATH, best_val_f1)
+        else:
+            epochs_without_improvement += 1
+
+        last_payload = {
+            "epoch": epoch,
+            "architecture": architecture,
+            "image_size": image_size,
+            "num_classes": NUM_CLASSES,
+            "class_names": list(CLASS_NAMES),
+            "class_to_idx": dict(CLASS_TO_IDX),
+            "dropout": DEFAULT_TRAINING_CONFIG.dropout,
+            "best_val_f1": best_val_f1,
+            "best_val_loss": best_val_loss,
+            "best_val_acc": best_val_acc,
+            "epochs_without_improvement": epochs_without_improvement,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "history": history,
+        }
+        torch.save(last_payload, LAST_CHECKPOINT_PATH)
+        _save_history_artifacts(history)
+        gc.collect()
+
+        if epochs_without_improvement >= patience:
+            logger.info("Early stopping triggered after %d epochs without improvement.", patience)
+            break
+
+    total_seconds = round(time.perf_counter() - training_start, 2)
+    summary = {
+        "architecture": architecture,
+        "image_size": image_size,
+        "batch_size": batch_size,
+        "epochs_completed": len(history),
+        "best_val_acc": round(best_val_acc, 5),
+        "best_val_f1": round(best_val_f1, 5),
+        "best_val_loss": round(best_val_loss, 5),
+        "total_training_seconds": total_seconds,
+        "best_checkpoint": str(BEST_MODEL_PATH),
+    }
+    logger.info("Training finished in %.2fs | Summary: %s", total_seconds, summary)
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Train NeuroScan AI Brain MRI classifier on CPU.")
+    parser.add_argument(
+        "--architecture",
+        type=str,
+        default=DEFAULT_TRAINING_CONFIG.architecture,
+        choices=list(DEFAULT_TRAINING_CONFIG.supported_architectures),
+    )
+    parser.add_argument("--epochs", type=int, default=DEFAULT_TRAINING_CONFIG.epochs)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_TRAINING_CONFIG.batch_size)
+    parser.add_argument("--img-size", type=int, default=DEFAULT_TRAINING_CONFIG.image_size)
+    parser.add_argument("--lr", type=float, default=DEFAULT_TRAINING_CONFIG.learning_rate)
+    parser.add_argument("--weight-decay", type=float, default=DEFAULT_TRAINING_CONFIG.weight_decay)
+    parser.add_argument("--patience", type=int, default=DEFAULT_TRAINING_CONFIG.early_stopping_patience)
+    parser.add_argument(
+        "--freeze-epochs", type=int, default=DEFAULT_TRAINING_CONFIG.freeze_backbone_epochs
+    )
+    parser.add_argument("--no-pretrained", action="store_true", help="Disable ImageNet pretrained weights.")
+    parser.add_argument("--no-class-weights", action="store_true", help="Disable inverse-frequency class weights.")
+    parser.add_argument("--resume", action="store_true", help="Resume from last_checkpoint.pt.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_TRAINING_CONFIG.seed)
+    args = parser.parse_args()
+
+    try:
+        summary = train_model(
+            architecture=args.architecture,
+            image_size=args.img_size,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            learning_rate=args.lr,
+            weight_decay=args.weight_decay,
+            patience=args.patience,
+            freeze_backbone_epochs=args.freeze_epochs,
+            pretrained=not args.no_pretrained,
+            use_class_weights=not args.no_class_weights,
+            resume=args.resume,
+            seed=args.seed,
+        )
+        print("\nTraining completed successfully:")
+        print(json.dumps(summary, indent=2))
+        return 0
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        print(f"\n[ERROR] {exc}")
+        return 1
+    except Exception as exc:
+        logger.exception("Training failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+=== FILE: training\transforms.py ===
+"""Image preprocessing, training-only augmentations, and safe image loading."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+from typing import BinaryIO, Tuple, Union
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+from torchvision import transforms
+
+from config import ALLOWED_IMAGE_EXTENSIONS, IMAGENET_MEAN, IMAGENET_STD
+
+ImageSource = Union[str, Path, bytes, BinaryIO, Image.Image]
+
+
+class InvalidImageError(ValueError):
+    """Raised when an uploaded or local image is invalid, unsupported, or corrupted."""
+
+
+def validate_image_extension(filename: str) -> str:
+    """Validate that the filename has an allowed MRI image extension."""
+    ext = Path(filename).suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        allowed = ", ".join(ALLOWED_IMAGE_EXTENSIONS)
+        raise InvalidImageError(
+            f"Unsupported image extension '{ext or 'none'}'. Allowed formats: {allowed}."
+        )
+    return ext
+
+
+def load_rgb_image(source: ImageSource, filename: str | None = None) -> Image.Image:
+    """Load, validate, orientation-correct, and convert an MRI image to RGB.
+
+    Supports file paths, raw bytes, binary streams, or PIL Image instances.
+    Raises InvalidImageError on missing files, bad extensions, or corrupted payloads.
+    """
+    if filename is not None:
+        validate_image_extension(filename)
+
+    if isinstance(source, Image.Image):
+        img = source.copy()
+        img.load()
+    elif isinstance(source, (str, Path)):
+        path = Path(source)
+        if not path.exists() or not path.is_file():
+            raise InvalidImageError(f"Image file not found: {path}")
+        validate_image_extension(path.name)
+        try:
+            with Image.open(path) as opened:
+                opened.verify()
+            with Image.open(path) as opened:
+                opened.load()
+                img = opened.copy()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+            raise InvalidImageError(f"Corrupted or unreadable image '{path.name}': {exc}") from exc
+    elif isinstance(source, (bytes, bytearray)):
+        if len(source) == 0:
+            raise InvalidImageError("Uploaded image file is empty.")
+        try:
+            with Image.open(BytesIO(source)) as opened:
+                opened.verify()
+            with Image.open(BytesIO(source)) as opened:
+                opened.load()
+                img = opened.copy()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+            raise InvalidImageError(f"Corrupted or unreadable image bytes: {exc}") from exc
+    elif hasattr(source, "read"):
+        raw = source.read()
+        if hasattr(source, "seek"):
+            try:
+                source.seek(0)
+            except Exception:
+                pass
+        return load_rgb_image(raw, filename=filename)
+    else:
+        raise InvalidImageError(f"Unsupported image input type: {type(source).__name__}")
+
+    img = ImageOps.exif_transpose(img)
+    if img.width < 16 or img.height < 16:
+        raise InvalidImageError(
+            f"Image dimensions ({img.width}x{img.height}) are too small for MRI classification."
+        )
+    return img.convert("RGB")
+
+
+def get_train_transforms(image_size: int = 224) -> transforms.Compose:
+    """Return training-only transforms with conservative, anatomically safe augmentations.
+
+    Augmentations chosen:
+    - Small rotation (+/- 12 deg): accounts for minor head tilt during MRI acquisition.
+    - Horizontal flip (p=0.5): justified by approximate left-right brain symmetry;
+      vertical flips are intentionally excluded to preserve superior-inferior orientation.
+    - Mild affine translation (5%) and scale (0.95-1.05): simulates FOV framing variance.
+    - Mild brightness/contrast jitter (0.15): simulates scanner intensity differences.
+    """
+    return transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size), antialias=True),
+            transforms.RandomRotation(degrees=12),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomAffine(
+                degrees=0,
+                translate=(0.05, 0.05),
+                scale=(0.95, 1.05),
+            ),
+            transforms.ColorJitter(brightness=0.15, contrast=0.15),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+
+def get_eval_transforms(image_size: int = 224) -> transforms.Compose:
+    """Return deterministic transforms used identically for validation, testing, and inference."""
+    return transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size), antialias=True),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+
+def get_preprocessing_summary(image_size: int = 224) -> dict[str, object]:
+    """Return human-readable metadata describing preprocessing and augmentation settings."""
+    return {
+        "image_size": [image_size, image_size],
+        "color_mode": "RGB (grayscale MRI channels replicated for ImageNet backbone)",
+        "normalization_mean": list(IMAGENET_MEAN),
+        "normalization_std": list(IMAGENET_STD),
+        "train_augmentations": [
+            "Resize to target resolution with antialiasing",
+            "RandomRotation(+/- 12 degrees)",
+            "RandomHorizontalFlip(p=0.5) [anatomically symmetric left-right axis only]",
+            "RandomAffine(translate=5%, scale=0.95-1.05)",
+            "ColorJitter(brightness=0.15, contrast=0.15)",
+        ],
+        "eval_inference_pipeline": [
+            "EXIF orientation correction",
+            "Convert to RGB",
+            f"Resize to ({image_size}, {image_size}) with antialiasing",
+            "Scale pixel values to [0, 1] and normalize with ImageNet mean/std",
+        ],
+    }
+=== FILE: training\__init__.py ===
+"""NeuroScan AI training and dataset pipeline package."""
+=== FILE: utils\logging_config.py ===
+"""Structured logging configuration for NeuroScan AI."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+from config import LOGS_DIR
+
+
+def get_logger(name: str, log_file: Optional[Path] = None, level: int = logging.INFO) -> logging.Logger:
+    """Create or retrieve a configured logger writing to console and optionally a file."""
+    logger = logging.getLogger(name)
+    if logger.handlers:
+        return logger
+
+    logger.setLevel(level)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    if log_file is None:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_file = LOGS_DIR / "neuroscan.log"
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(level)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    logger.propagate = False
+    return logger
+=== FILE: utils\metrics.py ===
+"""Evaluation metric computation for multiclass Brain MRI classification."""
+
+from __future__ import annotations
+
+from typing import Dict, List, Sequence, Tuple
+
+import numpy as np
+from sklearn.metrics import (
+    accuracy_score,
+    auc,
+    confusion_matrix,
+    f1_score,
+    precision_recall_fscore_support,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.preprocessing import label_binarize
+
+
+def compute_specificity_per_class(cm: np.ndarray) -> np.ndarray:
+    """Compute per-class specificity = TN / (TN + FP) from a confusion matrix."""
+    total = cm.sum()
+    specificities = np.zeros(cm.shape[0], dtype=np.float64)
+    for idx in range(cm.shape[0]):
+        tp = cm[idx, idx]
+        fp = cm[:, idx].sum() - tp
+        fn = cm[idx, :].sum() - tp
+        tn = total - (tp + fp + fn)
+        denom = tn + fp
+        specificities[idx] = float(tn / denom) if denom > 0 else 0.0
+    return specificities
+
+
+def compute_classification_metrics(
+    y_true: Sequence[int],
+    y_pred: Sequence[int],
+    y_prob: np.ndarray,
+    class_names: Sequence[str],
+    display_names: Dict[str, str],
+) -> Tuple[dict, list[dict], np.ndarray, dict]:
+    """Compute comprehensive overall, per-class, confusion matrix, and ROC metrics."""
+    y_true_arr = np.asarray(y_true, dtype=np.int64)
+    y_pred_arr = np.asarray(y_pred, dtype=np.int64)
+    y_prob_arr = np.asarray(y_prob, dtype=np.float64)
+    num_classes = len(class_names)
+    labels = list(range(num_classes))
+
+    cm = confusion_matrix(y_true_arr, y_pred_arr, labels=labels)
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_true_arr, y_pred_arr, labels=labels, zero_division=0
+    )
+    specificity = compute_specificity_per_class(cm)
+
+    accuracy = float(accuracy_score(y_true_arr, y_pred_arr))
+    macro_precision = float(np.mean(precision))
+    macro_recall = float(np.mean(recall))
+    macro_specificity = float(np.mean(specificity))
+    macro_f1 = float(f1_score(y_true_arr, y_pred_arr, average="macro", zero_division=0))
+    weighted_f1 = float(f1_score(y_true_arr, y_pred_arr, average="weighted", zero_division=0))
+    weighted_precision = float(
+        precision_recall_fscore_support(
+            y_true_arr, y_pred_arr, labels=labels, average="weighted", zero_division=0
+        )[0]
+    )
+    weighted_recall = float(
+        precision_recall_fscore_support(
+            y_true_arr, y_pred_arr, labels=labels, average="weighted", zero_division=0
+        )[1]
+    )
+
+    # One-vs-Rest ROC curves and ROC-AUC
+    y_true_bin = label_binarize(y_true_arr, classes=labels)
+    roc_data: dict[str, object] = {"per_class": {}, "macro_roc_auc": None, "weighted_roc_auc": None}
+
+    per_class_auc: List[float | None] = []
+    for idx, cls_name in enumerate(class_names):
+        cls_true = y_true_bin[:, idx]
+        if len(np.unique(cls_true)) < 2:
+            per_class_auc.append(None)
+            roc_data["per_class"][cls_name] = {
+                "display_name": display_names.get(cls_name, cls_name),
+                "fpr": [0.0, 1.0],
+                "tpr": [0.0, 1.0],
+                "auc": None,
+            }
+        else:
+            fpr, tpr, _ = roc_curve(cls_true, y_prob_arr[:, idx])
+            cls_auc = float(auc(fpr, tpr))
+            per_class_auc.append(cls_auc)
+            roc_data["per_class"][cls_name] = {
+                "display_name": display_names.get(cls_name, cls_name),
+                "fpr": [float(v) for v in fpr],
+                "tpr": [float(v) for v in tpr],
+                "auc": cls_auc,
+            }
+
+    try:
+        if len(np.unique(y_true_arr)) == num_classes:
+            roc_data["macro_roc_auc"] = float(
+                roc_auc_score(y_true_arr, y_prob_arr, multi_class="ovr", average="macro")
+            )
+            roc_data["weighted_roc_auc"] = float(
+                roc_auc_score(y_true_arr, y_prob_arr, multi_class="ovr", average="weighted")
+            )
+    except ValueError:
+        pass
+
+    per_class_rows: list[dict] = []
+    for idx, cls_name in enumerate(class_names):
+        tp = int(cm[idx, idx])
+        fn = int(cm[idx, :].sum() - tp)
+        fp = int(cm[:, idx].sum() - tp)
+        per_class_rows.append(
+            {
+                "class_name": cls_name,
+                "display_name": display_names.get(cls_name, cls_name),
+                "support": int(support[idx]),
+                "precision": float(precision[idx]),
+                "recall_sensitivity": float(recall[idx]),
+                "specificity": float(specificity[idx]),
+                "f1_score": float(f1[idx]),
+                "roc_auc": per_class_auc[idx],
+                "false_negatives": fn,
+                "false_positives": fp,
+            }
+        )
+
+    summary = {
+        "num_samples": int(len(y_true_arr)),
+        "accuracy": accuracy,
+        "macro_precision": macro_precision,
+        "macro_recall_sensitivity": macro_recall,
+        "macro_specificity": macro_specificity,
+        "macro_f1": macro_f1,
+        "weighted_precision": weighted_precision,
+        "weighted_recall": weighted_recall,
+        "weighted_f1": weighted_f1,
+        "macro_roc_auc": roc_data["macro_roc_auc"],
+        "weighted_roc_auc": roc_data["weighted_roc_auc"],
+        "total_false_negatives_tumor_classes": int(
+            sum(
+                row["false_negatives"]
+                for row in per_class_rows
+                if row["class_name"] != "notumor"
+            )
+        ),
+    }
+
+    return summary, per_class_rows, cm, roc_data
+=== FILE: utils\reproducibility.py ===
+"""Reproducibility utilities for deterministic seeding and device selection."""
+
+from __future__ import annotations
+
+import os
+import random
+
+import numpy as np
+import torch
+
+
+def set_seed(seed: int = 42) -> None:
+    """Set random seeds across Python, NumPy, and PyTorch for reproducibility."""
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def get_cpu_device() -> torch.device:
+    """Return the CPU device explicitly (NeuroScan AI targets CPU-only execution)."""
+    return torch.device("cpu")
+=== FILE: utils\visualization.py ===
+"""Visualization utilities for static report charts and interactive Plotly plots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Sequence
+
+import matplotlib
+matplotlib.use("Agg")  # Headless-safe backend on Windows
+import matplotlib.pyplot as plt
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+from PIL import Image
+
+from config import CLASS_DISPLAY_NAMES, CLASS_NAMES
+
+# Consistent medical AI color palette (deep navy, clinical cyan, slate, alert tones)
+NAVY = "#0F172A"
+NAVY_LIGHT = "#1E293B"
+CYAN = "#06B6D4"
+TEAL = "#0D9488"
+BLUE = "#2563EB"
+AMBER = "#D97706"
+CORAL = "#DC2626"
+SLATE = "#64748B"
+
+CLASS_COLORS: Dict[str, str] = {
+    "glioma": "#2563EB",
+    "meningioma": "#06B6D4",
+    "pituitary": "#0D9488",
+    "notumor": "#475569",
+}
+
+
+def save_class_distribution_chart(class_counts: Dict[str, int], output_path: Path) -> None:
+    """Save a clean horizontal/vertical bar chart of dataset class counts."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    labels = [CLASS_DISPLAY_NAMES.get(c, c) for c in CLASS_NAMES]
+    counts = [int(class_counts.get(c, 0)) for c in CLASS_NAMES]
+    colors = [CLASS_COLORS.get(c, BLUE) for c in CLASS_NAMES]
+
+    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
+    bars = ax.bar(labels, counts, color=colors, width=0.55, edgecolor="none")
+    ax.set_title("Brain MRI Dataset â€” Class Distribution", fontsize=13, fontweight="bold", color=NAVY, pad=12)
+    ax.set_ylabel("Number of Images", fontsize=10, color=NAVY)
+    ax.grid(axis="y", linestyle="--", alpha=0.3)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    max_count = max(counts) if counts else 1
+    for bar, count in zip(bars, counts):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + max_count * 0.02,
+            f"{count:,}",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+            fontweight="bold",
+            color=NAVY,
+        )
+
+    ax.set_ylim(0, max_count * 1.16 if max_count > 0 else 10)
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_sample_images_grid(
+    samples_by_class: Dict[str, List[Path]],
+    output_path: Path,
+    samples_per_class: int = 3,
+) -> None:
+    """Save a grid visualizing representative sample MRIs from each class."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = len(CLASS_NAMES)
+    cols = samples_per_class
+    fig, axes = plt.subplots(rows, cols, figsize=(cols * 3.0, rows * 2.8), dpi=140)
+    if rows == 1:
+        axes = np.expand_dims(axes, axis=0)
+
+    for r_idx, cls_name in enumerate(CLASS_NAMES):
+        paths = samples_by_class.get(cls_name, [])
+        display = CLASS_DISPLAY_NAMES.get(cls_name, cls_name)
+        for c_idx in range(cols):
+            ax = axes[r_idx, c_idx]
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if c_idx < len(paths) and paths[c_idx].exists():
+                try:
+                    with Image.open(paths[c_idx]) as img:
+                        rgb = img.convert("RGB")
+                        ax.imshow(rgb)
+                        ax.set_title(
+                            f"{display} ({img.width}x{img.height})",
+                            fontsize=9,
+                            color=NAVY,
+                        )
+                except Exception:
+                    ax.text(0.5, 0.5, "Unreadable", ha="center", va="center")
+            else:
+                ax.text(0.5, 0.5, f"No sample\n({display})", ha="center", va="center", color=SLATE)
+                ax.set_facecolor("#F1F5F9")
+
+    fig.suptitle("NeuroScan AI â€” Dataset Sample MRI Slices by Class", fontsize=13, fontweight="bold", color=NAVY)
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_training_curves(history: List[dict], output_path: Path) -> None:
+    """Save Training vs Validation Loss and Accuracy plots."""
+    if not history:
+        return
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    epochs = [row["epoch"] for row in history]
+    train_loss = [row["train_loss"] for row in history]
+    val_loss = [row["val_loss"] for row in history]
+    train_acc = [row["train_acc"] * 100.0 for row in history]
+    val_acc = [row["val_acc"] * 100.0 for row in history]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.6), dpi=150)
+
+    ax1.plot(epochs, train_acc, marker="o", color=BLUE, linewidth=2, label="Train Accuracy")
+    ax1.plot(epochs, val_acc, marker="s", color=CYAN, linewidth=2, label="Validation Accuracy")
+    ax1.set_title("Training vs Validation Accuracy", fontsize=12, fontweight="bold", color=NAVY)
+    ax1.set_xlabel("Epoch")
+    ax1.set_ylabel("Accuracy (%)")
+    ax1.grid(True, linestyle="--", alpha=0.3)
+    ax1.legend()
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    ax2.plot(epochs, train_loss, marker="o", color=NAVY, linewidth=2, label="Train Loss")
+    ax2.plot(epochs, val_loss, marker="s", color=AMBER, linewidth=2, label="Validation Loss")
+    ax2.set_title("Training vs Validation Loss", fontsize=12, fontweight="bold", color=NAVY)
+    ax2.set_xlabel("Epoch")
+    ax2.set_ylabel("Cross-Entropy Loss")
+    ax2.grid(True, linestyle="--", alpha=0.3)
+    ax2.legend()
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_confusion_matrix_plot(
+    cm: np.ndarray,
+    display_labels: Sequence[str],
+    output_path: Path,
+) -> None:
+    """Save confusion matrix heatmap PNG."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(6.5, 5.5), dpi=150)
+    im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    tick_marks = np.arange(len(display_labels))
+    ax.set_xticks(tick_marks)
+    ax.set_yticks(tick_marks)
+    ax.set_xticklabels(display_labels, rotation=20, ha="right", fontsize=9)
+    ax.set_yticklabels(display_labels, fontsize=9)
+    ax.set_ylabel("True Class", fontsize=10, fontweight="bold", color=NAVY)
+    ax.set_xlabel("Predicted Class", fontsize=10, fontweight="bold", color=NAVY)
+    ax.set_title("Test Set Confusion Matrix", fontsize=12, fontweight="bold", color=NAVY, pad=10)
+
+    thresh = cm.max() / 2.0 if cm.size > 0 else 0.5
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(
+                j,
+                i,
+                f"{int(cm[i, j])}",
+                ha="center",
+                va="center",
+                color="white" if cm[i, j] > thresh else NAVY,
+                fontsize=11,
+                fontweight="bold",
+            )
+
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_roc_curves_plot(roc_data: dict, output_path: Path) -> None:
+    """Save One-vs-Rest multiclass ROC curves PNG."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(7, 5.2), dpi=150)
+    per_class = roc_data.get("per_class", {})
+    for cls_name, info in per_class.items():
+        auc_val = info.get("auc")
+        label_auc = f"{auc_val:.3f}" if auc_val is not None else "N/A"
+        ax.plot(
+            info["fpr"],
+            info["tpr"],
+            linewidth=2,
+            color=CLASS_COLORS.get(cls_name, BLUE),
+            label=f"{info['display_name']} (AUC = {label_auc})",
+        )
+
+    ax.plot([0, 1], [0, 1], linestyle="--", color=SLATE, linewidth=1.2, label="Random Chance")
+    ax.set_xlim([0.0, 1.0])
+    ax.set_ylim([0.0, 1.03])
+    ax.set_xlabel("False Positive Rate", fontsize=10)
+    ax.set_ylabel("True Positive Rate (Sensitivity)", fontsize=10)
+    ax.set_title("One-vs-Rest ROC Curves (Test Set)", fontsize=12, fontweight="bold", color=NAVY)
+    ax.grid(True, linestyle="--", alpha=0.3)
+    ax.legend(loc="lower right", fontsize=9)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_per_class_metrics_plot(per_class_rows: List[dict], output_path: Path) -> None:
+    """Save grouped bar chart of per-class precision, recall, specificity, and F1."""
+    if not per_class_rows:
+        return
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    labels = [r["display_name"] for r in per_class_rows]
+    x = np.arange(len(labels))
+    width = 0.2
+
+    fig, ax = plt.subplots(figsize=(9, 4.8), dpi=150)
+    metrics_spec = [
+        ("precision", "Precision", BLUE),
+        ("recall_sensitivity", "Recall (Sensitivity)", CYAN),
+        ("specificity", "Specificity", TEAL),
+        ("f1_score", "F1-Score", NAVY),
+    ]
+    for idx, (key, title, color) in enumerate(metrics_spec):
+        vals = [r[key] * 100.0 for r in per_class_rows]
+        ax.bar(x + (idx - 1.5) * width, vals, width, label=title, color=color)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=10)
+    ax.set_ylim(0, 108)
+    ax.set_ylabel("Score (%)", fontsize=10)
+    ax.set_title("Per-Class Test Performance Breakdown", fontsize=12, fontweight="bold", color=NAVY)
+    ax.grid(axis="y", linestyle="--", alpha=0.3)
+    ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.12), frameon=False)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Interactive Plotly charts for the Streamlit dashboard
+# ---------------------------------------------------------------------------
+
+
+def plotly_probability_chart(probabilities: Dict[str, float]) -> go.Figure:
+    """Create a horizontal interactive probability distribution bar chart."""
+    ordered_classes = list(CLASS_NAMES)
+    labels = [CLASS_DISPLAY_NAMES[c] for c in ordered_classes]
+    probs_pct = [float(probabilities.get(c, 0.0)) * 100.0 for c in ordered_classes]
+    colors = [CLASS_COLORS[c] for c in ordered_classes]
+
+    fig = go.Figure(
+        go.Bar(
+            x=probs_pct,
+            y=labels,
+            orientation="h",
+            marker=dict(color=colors, line=dict(width=0)),
+            text=[f"{p:.2f}%" for p in probs_pct],
+            textposition="auto",
+            hovertemplate="<b>%{y}</b><br>Probability: %{x:.2f}%<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title="Class Probability Distribution",
+        xaxis=dict(title="Confidence (%)", range=[0, 105], gridcolor="#E2E8F0"),
+        yaxis=dict(title="", autorange="reversed"),
+        height=300,
+        margin=dict(l=20, r=20, t=45, b=30),
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font=dict(color=NAVY),
+    )
+    return fig
+
+
+def plotly_confusion_matrix(cm: List[List[int]], labels: List[str]) -> go.Figure:
+    """Create an interactive Plotly heatmap for the confusion matrix."""
+    cm_arr = np.asarray(cm, dtype=int)
+    fig = px.imshow(
+        cm_arr,
+        x=labels,
+        y=labels,
+        text_auto=True,
+        color_continuous_scale="Blues",
+        labels=dict(x="Predicted Class", y="True Class", color="Count"),
+        title="Test Set Confusion Matrix",
+    )
+    fig.update_layout(
+        height=420,
+        margin=dict(l=20, r=20, t=50, b=30),
+        paper_bgcolor="white",
+        font=dict(color=NAVY),
+    )
+    return fig
+
+
+def plotly_roc_curves(roc_data: dict) -> go.Figure:
+    """Create interactive One-vs-Rest ROC curves using Plotly."""
+    fig = go.Figure()
+    per_class = roc_data.get("per_class", {})
+    for cls_name, info in per_class.items():
+        auc_val = info.get("auc")
+        auc_str = f"{auc_val:.3f}" if auc_val is not None else "N/A"
+        fig.add_trace(
+            go.Scatter(
+                x=info["fpr"],
+                y=info["tpr"],
+                mode="lines",
+                name=f"{info['display_name']} (AUC={auc_str})",
+                line=dict(color=CLASS_COLORS.get(cls_name, BLUE), width=2.5),
+            )
+        )
+    fig.add_trace(
+        go.Scatter(
+            x=[0, 1],
+            y=[0, 1],
+            mode="lines",
+            name="Random Baseline",
+            line=dict(color=SLATE, width=1.5, dash="dash"),
+        )
+    )
+    fig.update_layout(
+        title="One-vs-Rest ROC Curves (Test Set)",
+        xaxis=dict(title="False Positive Rate", range=[0, 1], gridcolor="#E2E8F0"),
+        yaxis=dict(title="True Positive Rate", range=[0, 1.03], gridcolor="#E2E8F0"),
+        height=420,
+        margin=dict(l=20, r=20, t=50, b=30),
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font=dict(color=NAVY),
+        legend=dict(orientation="h", yanchor="bottom", y=-0.28, xanchor="center", x=0.5),
+    )
+    return fig
+
+
+def plotly_training_curves(history: List[dict]) -> go.Figure:
+    """Create interactive dual-subplot Training vs Validation accuracy & loss chart."""
+    from plotly.subplots import make_subplots
+
+    epochs = [h["epoch"] for h in history]
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=("Training vs Validation Accuracy (%)", "Training vs Validation Loss"),
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=epochs,
+            y=[h["train_acc"] * 100 for h in history],
+            mode="lines+markers",
+            name="Train Acc",
+            line=dict(color=BLUE, width=2.5),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=epochs,
+            y=[h["val_acc"] * 100 for h in history],
+            mode="lines+markers",
+            name="Val Acc",
+            line=dict(color=CYAN, width=2.5),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=epochs,
+            y=[h["train_loss"] for h in history],
+            mode="lines+markers",
+            name="Train Loss",
+            line=dict(color=NAVY, width=2.5),
+        ),
+        row=1,
+        col=2,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=epochs,
+            y=[h["val_loss"] for h in history],
+            mode="lines+markers",
+            name="Val Loss",
+            line=dict(color=AMBER, width=2.5),
+        ),
+        row=1,
+        col=2,
+    )
+    fig.update_layout(
+        height=390,
+        margin=dict(l=20, r=20, t=55, b=30),
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font=dict(color=NAVY),
+    )
+    fig.update_xaxes(title_text="Epoch", gridcolor="#E2E8F0")
+    fig.update_yaxes(gridcolor="#E2E8F0")
+    return fig
+
+
+def plotly_per_class_bar(per_class_rows: List[dict]) -> go.Figure:
+    """Create an interactive grouped bar chart of per-class performance metrics."""
+    labels = [r["display_name"] for r in per_class_rows]
+    fig = go.Figure()
+    for key, name, color in (
+        ("precision", "Precision", BLUE),
+        ("recall_sensitivity", "Recall (Sensitivity)", CYAN),
+        ("specificity", "Specificity", TEAL),
+        ("f1_score", "F1-Score", NAVY),
+    ):
+        fig.add_trace(
+            go.Bar(
+                name=name,
+                x=labels,
+                y=[r[key] * 100 for r in per_class_rows],
+                marker_color=color,
+                text=[f"{r[key] * 100:.1f}%" for r in per_class_rows],
+                textposition="outside",
+            )
+        )
+    fig.update_layout(
+        title="Per-Class Performance Metrics (%)",
+        barmode="group",
+        yaxis=dict(title="Score (%)", range=[0, 112], gridcolor="#E2E8F0"),
+        height=400,
+        margin=dict(l=20, r=20, t=50, b=30),
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font=dict(color=NAVY),
+    )
+    return fig
+=== FILE: utils\__init__.py ===
+"""NeuroScan AI utility modules."""
+=== FILE: app.py ===
+"""Main Streamlit entry point for NeuroScan AI."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import streamlit as st
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent
+if str(PROJECT_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT_DIR))
+
+import config  # noqa: F401, E402  (configures D: drive caches and temp dirs)
+from dashboard.components.data_loader import load_dashboard_state
+from dashboard.components.ui_blocks import render_sidebar_status
+
+st.set_page_config(
+    page_icon=":material/neurology:",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Shared session state initialized once
+if "mri_image_bytes" not in st.session_state:
+    st.session_state.mri_image_bytes = None
+if "mri_image_name" not in st.session_state:
+    st.session_state.mri_image_name = None
+if "last_prediction" not in st.session_state:
+    st.session_state.last_prediction = None
+
+pages = [
+    st.Page(
+        "dashboard/pages/overview.py",
+        title="Overview",
+        icon=":material/neurology:",
+        default=True,
+        help=(
+            "Platform overview, workflow diagram, dataset summary, model architecture, "
+            "and verified test-set accuracy and macro F1-score."
+        ),
+    ),
+    st.Page(
+        "dashboard/pages/mri_analysis.py",
+        title="MRI analysis",
+        icon=":material/radiology:",
+        help=(
+            "Upload a brain MRI image (JPG, JPEG, or PNG), inspect dimensions, run "
+            "CPU inference, and explore 4-class confidence probabilities."
+        ),
+    ),
+    st.Page(
+        "dashboard/pages/explainable_ai.py",
+        title="Explainable AI",
+        icon=":material/psychology:",
+        help=(
+            "Visualize real Grad-CAM feature activation heatmaps and overlays on the "
+            "MRI scan to inspect regions influencing the prediction."
+        ),
+    ),
+    st.Page(
+        "dashboard/pages/model_performance.py",
+        title="Model performance",
+        icon=":material/monitoring:",
+        help=(
+            "Interactive test-set evaluation metrics, confusion matrix, One-vs-Rest "
+            "ROC curves, per-class metrics, and training history curves."
+        ),
+    ),
+    st.Page(
+        "dashboard/pages/dataset_explorer.py",
+        title="Dataset explorer",
+        icon=":material/dataset:",
+        help=(
+            "Explore class distribution, duplicate-aware splits, image resolutions, "
+            "preprocessing steps, sample scans, and dataset limitations."
+        ),
+    ),
+    st.Page(
+        "dashboard/pages/about.py",
+        title="About",
+        icon=":material/info:",
+        help=(
+            "Project objectives, technical stack, CPU hardware design, limitations, "
+            "and educational medical safety disclaimer."
+        ),
+    ),
+]
+
+page = st.navigation(pages, position="sidebar")
+
+dashboard_state = load_dashboard_state()
+render_sidebar_status(dashboard_state)
+
+st.title(page.title, icon=page.icon, anchor=False)
+page.run()
+=== FILE: config.py ===
+"""Central configuration for NeuroScan AI.
+
+All paths are anchored to PROJECT_ROOT using pathlib so the platform runs
+portably on Windows and stores caches, temporary files, datasets, models,
+and outputs strictly inside the project directory on D:.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Tuple
+
+# Project root directory (D:\project\NeuroScan-AI or wherever the repo resides)
+PROJECT_ROOT: Path = Path(__file__).resolve().parent
+
+# Local cache & temporary directories (kept inside PROJECT_ROOT, off C:)
+CACHE_DIR: Path = PROJECT_ROOT / ".cache"
+PIP_CACHE_DIR: Path = CACHE_DIR / "pip"
+TORCH_CACHE_DIR: Path = CACHE_DIR / "torch"
+MPL_CACHE_DIR: Path = CACHE_DIR / "matplotlib"
+TMP_DIR: Path = PROJECT_ROOT / ".tmp"
+
+# Data directories
+DATA_DIR: Path = PROJECT_ROOT / "data"
+RAW_DATA_DIR: Path = DATA_DIR / "raw"
+PROCESSED_DATA_DIR: Path = DATA_DIR / "processed"
+SPLITS_CSV_PATH: Path = PROCESSED_DATA_DIR / "splits.csv"
+DEDUP_REPORT_CSV_PATH: Path = PROCESSED_DATA_DIR / "duplicates_report.csv"
+
+# Model & checkpoint directories
+MODELS_DIR: Path = PROJECT_ROOT / "models"
+CHECKPOINTS_DIR: Path = MODELS_DIR / "checkpoints"
+BEST_MODEL_PATH: Path = CHECKPOINTS_DIR / "best_model.pt"
+LAST_CHECKPOINT_PATH: Path = CHECKPOINTS_DIR / "last_checkpoint.pt"
+
+# Output directories
+OUTPUTS_DIR: Path = PROJECT_ROOT / "outputs"
+METRICS_DIR: Path = OUTPUTS_DIR / "metrics"
+GRAPHS_DIR: Path = OUTPUTS_DIR / "graphs"
+REPORTS_DIR: Path = OUTPUTS_DIR / "reports"
+LOGS_DIR: Path = OUTPUTS_DIR / "logs"
+
+# Standard output artifacts
+DATASET_REPORT_JSON: Path = REPORTS_DIR / "dataset_report.json"
+DATASET_SAMPLES_GRID: Path = GRAPHS_DIR / "dataset_samples.png"
+DATASET_CLASS_DIST_PNG: Path = GRAPHS_DIR / "dataset_class_distribution.png"
+
+TRAINING_HISTORY_JSON: Path = METRICS_DIR / "training_history.json"
+TRAINING_HISTORY_CSV: Path = METRICS_DIR / "training_history.csv"
+TRAINING_CURVES_PNG: Path = GRAPHS_DIR / "training_curves.png"
+
+EVALUATION_METRICS_JSON: Path = METRICS_DIR / "evaluation_metrics.json"
+PER_CLASS_METRICS_CSV: Path = METRICS_DIR / "per_class_metrics.csv"
+CONFUSION_MATRIX_CSV: Path = METRICS_DIR / "confusion_matrix.csv"
+ROC_DATA_JSON: Path = METRICS_DIR / "roc_curves.json"
+CONFUSION_MATRIX_PNG: Path = GRAPHS_DIR / "confusion_matrix.png"
+ROC_CURVES_PNG: Path = GRAPHS_DIR / "roc_curves.png"
+PER_CLASS_METRICS_PNG: Path = GRAPHS_DIR / "per_class_metrics.png"
+
+# Canonical 4-class definitions
+CLASS_NAMES: Tuple[str, ...] = ("glioma", "meningioma", "pituitary", "notumor")
+CLASS_DISPLAY_NAMES: Dict[str, str] = {
+    "glioma": "Glioma",
+    "meningioma": "Meningioma",
+    "pituitary": "Pituitary",
+    "notumor": "No Tumor",
+}
+CLASS_TO_IDX: Dict[str, int] = {name: idx for idx, name in enumerate(CLASS_NAMES)}
+IDX_TO_CLASS: Dict[int, str] = {idx: name for idx, name in enumerate(CLASS_NAMES)}
+NUM_CLASSES: int = len(CLASS_NAMES)
+
+# Folder alias normalization so raw Kaggle folders map consistently
+CLASS_FOLDER_ALIASES: Dict[str, str] = {
+    "glioma": "glioma",
+    "glioma_tumor": "glioma",
+    "meningioma": "meningioma",
+    "meningioma_tumor": "meningioma",
+    "pituitary": "pituitary",
+    "pituitary_tumor": "pituitary",
+    "notumor": "notumor",
+    "no_tumor": "notumor",
+    "no tumor": "notumor",
+    "normal": "notumor",
+}
+
+ALLOWED_IMAGE_EXTENSIONS: Tuple[str, ...] = (".jpg", ".jpeg", ".png")
+
+# ImageNet normalization statistics for pretrained MobileNetV3-Small / ResNet18
+IMAGENET_MEAN: Tuple[float, float, float] = (0.485, 0.456, 0.406)
+IMAGENET_STD: Tuple[float, float, float] = (0.229, 0.224, 0.225)
+
+# Dataset metadata (Kaggle: masoudnickparvar/brain-tumor-mri-dataset)
+DATASET_INFO: Dict[str, str] = {
+    "name": "Brain Tumor MRI Dataset",
+    "author": "Masoud Nickparvar",
+    "url": "https://www.kaggle.com/datasets/masoudnickparvar/brain-tumor-mri-dataset",
+    "license": "CC0: Public Domain (verify on Kaggle dataset page before redistribution)",
+    "description": (
+        "Four-class Brain MRI dataset combining Figshare, SARTAJ, and Br35H sources "
+        "into Training and Testing folders covering Glioma, Meningioma, Pituitary, and No Tumor."
+    ),
+}
+
+MEDICAL_DISCLAIMER: str = (
+    "This tool is intended for educational and research purposes only. "
+    "It is not a substitute for professional medical diagnosis or clinical evaluation."
+)
+
+
+@dataclass(frozen=True)
+class TrainingConfig:
+    """Hardware-conscious default hyperparameters for CPU-only training."""
+
+    architecture: str = "mobilenet_v3_small"
+    image_size: int = 224
+    batch_size: int = 8
+    num_workers: int = 0  # Required on Windows for stability and low RAM usage
+    pin_memory: bool = False
+    epochs: int = 15
+    learning_rate: float = 3e-4
+    weight_decay: float = 1e-4
+    early_stopping_patience: int = 5
+    min_delta: float = 1e-4
+    dropout: float = 0.2
+    freeze_backbone_epochs: int = 2
+    pretrained: bool = True
+    seed: int = 42
+    train_ratio: float = 0.70
+    val_ratio: float = 0.15
+    test_ratio: float = 0.15
+    supported_architectures: Tuple[str, ...] = field(
+        default=("mobilenet_v3_small", "resnet18")
+    )
+
+
+DEFAULT_TRAINING_CONFIG = TrainingConfig()
+
+
+def ensure_project_directories() -> None:
+    """Create required project directories if they do not exist."""
+    for directory in (
+        CACHE_DIR,
+        PIP_CACHE_DIR,
+        TORCH_CACHE_DIR,
+        MPL_CACHE_DIR,
+        TMP_DIR,
+        DATA_DIR,
+        RAW_DATA_DIR,
+        PROCESSED_DATA_DIR,
+        MODELS_DIR,
+        CHECKPOINTS_DIR,
+        OUTPUTS_DIR,
+        METRICS_DIR,
+        GRAPHS_DIR,
+        REPORTS_DIR,
+        LOGS_DIR,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def configure_runtime_environment() -> None:
+    """Direct ML framework caches and temp directories into PROJECT_ROOT."""
+    ensure_project_directories()
+    os.environ.setdefault("TORCH_HOME", str(TORCH_CACHE_DIR))
+    os.environ.setdefault("MPLCONFIGDIR", str(MPL_CACHE_DIR))
+    os.environ.setdefault("PIP_CACHE_DIR", str(PIP_CACHE_DIR))
+    os.environ.setdefault("TMP", str(TMP_DIR))
+    os.environ.setdefault("TEMP", str(TMP_DIR))
+    # Prevent excessive thread oversubscription on 6-core Ryzen 5 5625U / 8 GB RAM
+    os.environ.setdefault("OMP_NUM_THREADS", "4")
+    os.environ.setdefault("MKL_NUM_THREADS", "4")
+
+
+configure_runtime_environment()
+=== FILE: README.md ===
+# NeuroScan AI
+
+**An Explainable Deep Learning Platform for Brain Tumor MRI Classification**
+
+NeuroScan AI is an educational and research medical imaging platform that classifies 2D Brain MRI scans into four categories (**Glioma**, **Meningioma**, **Pituitary**, and **No Tumor**) using CPU-optimized PyTorch transfer learning (**MobileNetV3-Small**), leakage-safe dataset splitting, quantitative evaluation, and **Grad-CAM** visual explanations inside a six-page **Streamlit** web dashboard.
+
+> **Medical Disclaimer:** This tool is intended for educational and research purposes only. It is not a substitute for professional medical diagnosis or clinical evaluation.
+
+---
+
+## Key Features
+
+- **CPU-Only & 8 GB RAM Friendly:** Built for Windows laptops without a dedicated GPU (e.g., AMD Ryzen 5 5625U, 8 GB RAM). Streams images lazily from disk (`num_workers=0`, default `batch_size=8`), monitors RSS memory and epoch duration, supports early stopping, and saves/resumes checkpoints cleanly.
+- **Leakage-Safe Dataset Pipeline:** Validates image integrity, detects corrupted files, removes exact SHA-256 duplicates, identifies near-duplicate perceptual-hash (`dHash`) groups across raw folders, and creates reproducible group-stratified `train` (70%), `val` (15%), and `test` (15%) splits.
+- **Transfer Learning Architecture:** Pretrained ImageNet `mobilenet_v3_small` (and optional `resnet18` baseline) with staged backbone freezing/fine-tuning, AdamW optimizer, `ReduceLROnPlateau` scheduler, and balanced `CrossEntropyLoss`.
+- **Comprehensive Independent Evaluation:** Computes Accuracy, Precision, Recall/Sensitivity, Specificity, Macro/Weighted F1-score, One-vs-Rest ROC-AUC, Confusion Matrix, false negatives, and exports JSON, CSV, and PNG charts.
+- **Explainable AI (Grad-CAM):** Extracts activations and gradients from the final convolutional block to generate heatmaps, overlays, peak attention regions, and plain-language explanations.
+- **Interactive 6-Page Dashboard:** Overview, MRI Analysis, Explainable AI, Model Performance, Dataset Explorer, and About.
+
+---
+
+## Project Structure
+
+```text
+NeuroScan-AI/
+â”œâ”€â”€ app.py                        # Streamlit multipage entry point
+â”œâ”€â”€ config.py                     # Central paths (D: drive safe), hyperparameters, constants
+â”œâ”€â”€ requirements.txt              # Python dependencies (CPU-only PyTorch + Streamlit)
+â”œâ”€â”€ .streamlit/config.toml        # Medical AI light + dark-navy sidebar theme
+â”œâ”€â”€ models/
+â”‚   â”œâ”€â”€ architecture.py           # MobileNetV3-Small & ResNet18 builders + Grad-CAM layer lookup
+â”‚   â””â”€â”€ checkpoints/              # Saved best_model.pt & last_checkpoint.pt
+â”œâ”€â”€ training/
+â”‚   â”œâ”€â”€ download_dataset.py       # Optional Kaggle dataset download helper
+â”‚   â”œâ”€â”€ inspect_dataset.py        # Integrity check, deduplication, group-stratified splitting
+â”‚   â”œâ”€â”€ transforms.py             # Safe image validation, training augmentations, eval transforms
+â”‚   â”œâ”€â”€ dataset.py                # Lazy disk-backed PyTorch Dataset & Windows DataLoader
+â”‚   â”œâ”€â”€ train.py                  # CPU training loop with early stopping & checkpoint resume
+â”‚   â””â”€â”€ evaluate.py               # Held-out test evaluation & report/plot export
+â”œâ”€â”€ inference/
+â”‚   â””â”€â”€ predictor.py              # Reusable single-image inference engine (torch.inference_mode)
+â”œâ”€â”€ explainability/
+â”‚   â””â”€â”€ gradcam.py                # PyTorch Grad-CAM heatmap, overlay, and region summary
+â”œâ”€â”€ dashboard/
+â”‚   â”œâ”€â”€ components/               # Cached resource/data loaders & shared UI blocks
+â”‚   â””â”€â”€ pages/                    # 6 modular Streamlit pages
+â”œâ”€â”€ utils/
+â”‚   â”œâ”€â”€ logging_config.py         # Structured file + console logging
+â”‚   â”œâ”€â”€ metrics.py                # Confusion matrix, sensitivity, specificity, F1, ROC-AUC
+â”‚   â”œâ”€â”€ reproducibility.py        # Deterministic seed & CPU device helpers
+â”‚   â””â”€â”€ visualization.py          # Matplotlib static charts & Plotly interactive figures
+â”œâ”€â”€ tests/                        # Pytest unit, pipeline, Grad-CAM, and AppTest UI tests
+â”œâ”€â”€ data/
+â”‚   â”œâ”€â”€ raw/                      # Raw Kaggle MRI folders
+â”‚   â””â”€â”€ processed/                # splits.csv & duplicates_report.csv
+â””â”€â”€ outputs/
+    â”œâ”€â”€ metrics/                  # evaluation_metrics.json, CSVs, training_history
+    â”œâ”€â”€ graphs/                   # Static PNG charts
+    â””â”€â”€ reports/                  # dataset_report.json
+```
+
+---
+
+## Windows PowerShell Setup & Launch Commands
+
+Run all commands from the project root (`NeuroScan-AI`):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 1. Place or Download Dataset
+
+Place the Kaggle **Brain Tumor MRI Dataset** (`masoudnickparvar/brain-tumor-mri-dataset`) under `data\raw\` (either `Training/` and `Testing/` folders or the 4 class folders `glioma`, `meningioma`, `pituitary`, `notumor`), or run the download helper:
+
+```powershell
+python training/download_dataset.py
+```
+
+### 2. Inspect Dataset & Create Splits
+
+```powershell
+python training/inspect_dataset.py
+```
+
+### 3. Train the Model (CPU-Only)
+
+```powershell
+python training/train.py
+```
+
+Configurable options (examples):
+
+```powershell
+python training/train.py --epochs 10 --batch-size 8 --img-size 224
+python training/train.py --resume
+```
+
+### 4. Evaluate on the Isolated Test Split
+
+```powershell
+python training/evaluate.py
+```
+
+### 5. Run Automated Tests
+
+```powershell
+pytest -v
+```
+
+### 6. Launch the Streamlit Web Dashboard
+
+```powershell
+streamlit run app.py
+```
+
+---
+
+## Dataset & Limitations
+
+- **Source:** [Brain Tumor MRI Dataset on Kaggle](https://www.kaggle.com/datasets/masoudnickparvar/brain-tumor-mri-dataset) (Masoud Nickparvar; CC0: Public Domain â€” verify license terms on Kaggle before redistribution).
+- **Known Limitations:**
+  - Public Kaggle releases do not include verified patient IDs across all slices. Perceptual-hash (`dHash`) group-aware splitting prevents exact and near-duplicate leakage across splits, though visually distinct slices from the same subject could still occur.
+  - Combines multiple public MRI cohorts (Figshare, SARTAJ, Br35H) with heterogeneous resolution and contrast windowing.
+  - 2D slice-level classification lacks 3D volumetric MRI context and clinical history.
+  - Grad-CAM produces coarse spatial heatmaps from final convolutional features, not clinical tumor segmentations.
+  - Intended strictly for educational and research exploration, not clinical diagnosis.
+============================= test session starts =============================
+platform win32 -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- D:\project\NeuroScan-AI\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\project\NeuroScan-AI
+plugins: anyio-4.16.0
+collecting ... collected 6 items / 4 errors
+
+=================================== ERRORS ====================================
+___________________ ERROR collecting tests/test_dataset.py ____________________
+ImportError while importing test module 'D:\project\NeuroScan-AI\tests\test_dataset.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+C:\Users\SMARTtech\AppData\Local\Python\pythoncore-3.12-64\Lib\importlib\__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_dataset.py:12: in <module>
+    from config import CLASS_NAMES
+E   ModuleNotFoundError: No module named 'config'
+___________________ ERROR collecting tests/test_gradcam.py ____________________
+ImportError while importing test module 'D:\project\NeuroScan-AI\tests\test_gradcam.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+C:\Users\SMARTtech\AppData\Local\Python\pythoncore-3.12-64\Lib\importlib\__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_gradcam.py:10: in <module>
+    from config import CLASS_NAMES, NUM_CLASSES
+E   ModuleNotFoundError: No module named 'config'
+____________________ ERROR collecting tests/test_model.py _____________________
+ImportError while importing test module 'D:\project\NeuroScan-AI\tests\test_model.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+C:\Users\SMARTtech\AppData\Local\Python\pythoncore-3.12-64\Lib\importlib\__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_model.py:8: in <module>
+    from config import NUM_CLASSES
+E   ModuleNotFoundError: No module named 'config'
+__________________ ERROR collecting tests/test_prediction.py __________________
+ImportError while importing test module 'D:\project\NeuroScan-AI\tests\test_prediction.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+C:\Users\SMARTtech\AppData\Local\Python\pythoncore-3.12-64\Lib\importlib\__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\test_prediction.py:13: in <module>
+    from config import CLASS_NAMES, CLASS_TO_IDX, NUM_CLASSES
+E   ModuleNotFoundError: No module named 'config'
+=========================== short test summary info ===========================
+ERROR tests/test_dataset.py
+ERROR tests/test_gradcam.py
+ERROR tests/test_model.py
+ERROR tests/test_prediction.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 4 errors during collection !!!!!!!!!!!!!!!!!!!
+============================= 4 errors in 18.11s ==============================

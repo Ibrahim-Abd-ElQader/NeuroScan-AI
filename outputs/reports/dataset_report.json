@@ -1,0 +1,106 @@
+{
+  "dataset_info": {
+    "name": "Brain Tumor MRI Dataset",
+    "author": "Masoud Nickparvar",
+    "url": "https://www.kaggle.com/datasets/masoudnickparvar/brain-tumor-mri-dataset",
+    "license": "CC0: Public Domain (verify on Kaggle dataset page before redistribution)",
+    "description": "Four-class Brain MRI dataset combining Figshare, SARTAJ, and Br35H sources into Training and Testing folders covering Glioma, Meningioma, Pituitary, and No Tumor."
+  },
+  "raw_directory": "D:\\NeuroScan-AI\\data\\raw",
+  "splits_csv": "D:\\NeuroScan-AI\\data\\processed\\splits.csv",
+  "total_discovered_files": 7200,
+  "corrupted_images_count": 0,
+  "corrupted_images": [],
+  "exact_duplicates_detected": 187,
+  "exact_duplicates_removed": 187,
+  "near_duplicate_images_extra": 1039,
+  "cross_original_split_duplicate_groups": 284,
+  "conflicting_label_images_removed": 7,
+  "total_valid_images": 7006,
+  "images_per_class": {
+    "glioma": 1785,
+    "meningioma": 1778,
+    "pituitary": 1762,
+    "notumor": 1681
+  },
+  "class_distribution_percent": {
+    "glioma": 25.48,
+    "meningioma": 25.38,
+    "pituitary": 25.15,
+    "notumor": 23.99
+  },
+  "display_names": {
+    "glioma": "Glioma",
+    "meningioma": "Meningioma",
+    "pituitary": "Pituitary",
+    "notumor": "No Tumor"
+  },
+  "split_strategy": "Perceptual-hash (dHash) group-aware StratifiedGroupKFold (70% train / 15% val / 15% test)",
+  "patient_identifiers_found": 0,
+  "leaked_groups_across_splits": 0,
+  "split_counts": {
+    "train": {
+      "total": 4904,
+      "by_class": {
+        "glioma": 1250,
+        "meningioma": 1244,
+        "pituitary": 1233,
+        "notumor": 1177
+      }
+    },
+    "val": {
+      "total": 1050,
+      "by_class": {
+        "glioma": 267,
+        "meningioma": 267,
+        "pituitary": 264,
+        "notumor": 252
+      }
+    },
+    "test": {
+      "total": 1052,
+      "by_class": {
+        "glioma": 268,
+        "meningioma": 267,
+        "pituitary": 265,
+        "notumor": 252
+      }
+    }
+  },
+  "image_formats": {
+    "JPEG": 7196,
+    "PNG": 4
+  },
+  "image_color_modes": {
+    "RGB": 4129,
+    "L": 3067,
+    "RGBA": 3,
+    "P": 1
+  },
+  "dimensions_summary": {
+    "min_width": 150,
+    "max_width": 1375,
+    "mean_width": 453.3,
+    "min_height": 167,
+    "max_height": 1446,
+    "mean_height": 456.9,
+    "top_resolutions": {
+      "512x512": 5014,
+      "225x225": 338,
+      "630x630": 90,
+      "201x251": 57,
+      "228x221": 51,
+      "232x217": 50,
+      "236x236": 48,
+      "442x442": 48,
+      "150x198": 44,
+      "200x252": 43
+    }
+  },
+  "limitations": [
+    "Public Kaggle MRI releases do not provide verified patient identifiers across all slices; near-duplicate perceptual hash grouping mitigates slice leakage, but multiple distinct slices from the same scan may still exist if visually dissimilar.",
+    "The dataset aggregates multiple heterogeneous public sources (Figshare, SARTAJ, Br35H) with varying image resolutions, contrast windowing, and scanner protocols.",
+    "2D slice-level MRI classification lacks 3D volumetric context and clinical patient history.",
+    "Original Kaggle Testing/Training directories can share near-duplicates; therefore NeuroScan AI performs exact deduplication and group-aware re-splitting with a strictly isolated test partition."
+  ]
+}
